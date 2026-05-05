@@ -1,0 +1,28 @@
+---
+name: CI
+
+"on":
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    name: Build and Test
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        run: |
+          git clone --depth=1 http://git/The_Kindled/rust-dicom-broker.git .
+          git fetch origin ${{ github.ref }}
+          git checkout ${{ github.sha }}
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        run: cargo test
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
