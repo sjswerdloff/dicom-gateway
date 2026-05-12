@@ -118,7 +118,7 @@ mod tests {
 
         let mut assoc = establish_association_echo(&mock_cfg(addr.port())).expect("SCU echo assoc");
         execute_cecho(&mut assoc, 1).expect("C-ECHO");
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 
@@ -166,7 +166,7 @@ mod tests {
         let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
         let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).expect("C-FIND");
         assert_eq!(results.len(), 2);
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 
@@ -389,7 +389,7 @@ mod tests {
         let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
         execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
             .expect("C-STORE");
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 }

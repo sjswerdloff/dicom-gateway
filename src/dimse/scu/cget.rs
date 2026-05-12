@@ -81,7 +81,7 @@ fn collect_pdata<S: Read + Write + CloseSocket>(
     let mut pc_id = 0u8;
 
     // First drain any matching items left over from a previous call
-    let prev: Vec<PDataValue> = spillover.drain(..).collect();
+    let prev: Vec<PDataValue> = std::mem::take(spillover);
     let mut leftover = Vec::new();
     for item in prev {
         if item.value_type == want {

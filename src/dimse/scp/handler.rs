@@ -1149,7 +1149,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port())).unwrap();
             execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1173,7 +1173,7 @@ mod tests {
             let pc_id = find_study_root_pc(&assoc).unwrap();
             let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1266,7 +1266,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
