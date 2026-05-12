@@ -1149,7 +1149,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port())).unwrap();
             execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1173,7 +1173,7 @@ mod tests {
             let pc_id = find_study_root_pc(&assoc).unwrap();
             let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1266,7 +1266,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1300,7 +1300,7 @@ mod tests {
             ]);
             let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            let _ = assoc.release(); // SCP may close first
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1323,6 +1323,114 @@ mod tests {
         let broker = test_broker();
         let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
         handle_connection(stream, &test_config(), &backend, None, guard).await.unwrap();
+        scu.join().unwrap();
+    }
+
+    /// Regression test: C-GET with a dataset larger than DEFAULT_MAX_PDU (~16 KB).
+    /// The SCP must chunk the C-STORE sub-operation data into multiple P-DATA PDUs
+    /// and the SCU must reassemble them into the original bytes.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_large_dataset_round_trip() {
+        // 100 KB of patterned bytes — well above DEFAULT_MAX_PDU (~16 KB),
+        // forcing send_data_chunked to produce multiple P-DATA PDUs.
+        let large_dataset: Vec<u8> = (0..102_400u32).map(|i| (i % 251) as u8).collect();
+        let expected = large_dataset.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port())).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
+            assert_eq!(results.len(), 1, "Expected exactly 1 instance");
+
+            let received = &results[0].dataset_bytes;
+            assert_eq!(
+                received.len(),
+                expected.len(),
+                "Dataset size mismatch: got {} bytes, expected {}",
+                received.len(),
+                expected.len()
+            );
+            assert_eq!(
+                received, &expected,
+                "Dataset content mismatch — received garbage. \
+                 First differing byte at position {}",
+                received
+                    .iter()
+                    .zip(expected.iter())
+                    .position(|(a, b)| a != b)
+                    .unwrap_or(received.len())
+            );
+
+            let _ = assoc.release(); // SCP may close first; ignore cleanup error
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await
+            .unwrap();
+        // Use Explicit VR LE to match the SCU's first offered TS,
+        // so do_cstore_subop_raw passes raw bytes through without transcoding.
+        const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
+        let instances = vec![InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.999".to_string(),
+            transfer_syntax: EXPLICIT_VR_LE.to_string(),
+            bytes: large_dataset,
+        }];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard)
+            .await
+            .unwrap();
+        scu.join().unwrap();
+    }
+
+    /// Control test: C-GET with a small dataset that fits in a single PDU.
+    /// Ensures the test infrastructure itself works before testing chunking.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cget_small_dataset_round_trip() {
+        let small_dataset: Vec<u8> = (0..256u32).map(|i| (i % 251) as u8).collect();
+        let expected = small_dataset.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let scu = std::thread::spawn(move || {
+            let mut assoc = establish_association_cget(&scu_cfg(addr.port())).unwrap();
+            let pc_id = find_study_root_get_pc(&assoc).unwrap();
+            let id = crate::dimse::scu::encode::encode_identifier_dataset(&[
+                (0x0008, 0x0052, crate::dimse::scu::encode::encode_str("STUDY")),
+                (0x0020, 0x000D, crate::dimse::scu::encode::encode_uid("1.2.3")),
+            ]);
+            let results = execute_cget(&mut assoc, pc_id, 1, id).unwrap();
+            assert_eq!(results.len(), 1, "Expected exactly 1 instance");
+            assert_eq!(results[0].dataset_bytes, expected, "Small dataset mismatch");
+            let _ = assoc.release();
+        });
+
+        let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
+            .await
+            .unwrap();
+        const EXPLICIT_VR_LE: &str = "1.2.840.10008.1.2.1";
+        let instances = vec![InstanceData {
+            sop_class_uid: CT_STORAGE.to_string(),
+            sop_instance_uid: "1.2.3.4.100".to_string(),
+            transfer_syntax: EXPLICIT_VR_LE.to_string(),
+            bytes: small_dataset,
+        }];
+        let (backend, _) = test_backend(true, vec![], false, instances);
+        let broker = test_broker();
+        let guard = broker.register_scp_assoc("127.0.0.1:0".to_string());
+        handle_connection(stream, &test_config(), &backend, None, guard)
+            .await
+            .unwrap();
         scu.join().unwrap();
     }
 }

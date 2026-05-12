@@ -26,3 +26,4 @@ dicom-broker.log
 dicom-archive/
 tmp/
 .licenseheader.txt
+code-graph.db/

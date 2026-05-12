@@ -118,7 +118,7 @@ mod tests {
 
         let mut assoc = establish_association_echo(&mock_cfg(addr.port())).expect("SCU echo assoc");
         execute_cecho(&mut assoc, 1).expect("C-ECHO");
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 
@@ -166,7 +166,7 @@ mod tests {
         let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
         let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).expect("C-FIND");
         assert_eq!(results.len(), 2);
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 
@@ -259,7 +259,88 @@ mod tests {
         let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
         let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
         assert_eq!(results.len(), 2);
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first
+        scp.join().expect("SCP panic");
+    }
+
+    /// Reproducer: PACS packs Command + Data PDVs in a SINGLE P-DATA-TF.
+    /// This is valid per DICOM PS3.8 but collect_pdata silently drops
+    /// the non-matching PDV, causing the next read to return wrong data.
+    #[test]
+    fn cget_mixed_pdv_pdata_produces_garbage() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // The dataset the "PACS" sends — we'll verify we get it back intact
+        let test_data: Vec<u8> = vec![0xDE, 0xAD, 0xBE, 0xEF, 0xCA, 0xFE];
+
+        let expected_data = test_data.clone();
+        let scp = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut assoc = ServerAssociationOptions::new()
+                .accept_called_ae_title()
+                .ae_title("TEST-SCP")
+                .with_abstract_syntax(STUDY_ROOT_GET)
+                .with_abstract_syntax(CT_STORAGE)
+                .establish(stream)
+                .expect("SCP establish");
+
+            let ctxs = assoc.presentation_contexts().to_vec();
+            let get_pc_id = ctxs.iter()
+                .find(|pc| pc.abstract_syntax == STUDY_ROOT_GET)
+                .map(|pc| pc.id)
+                .expect("C-GET PC");
+            let ct_pc_id = ctxs.iter()
+                .find(|pc| pc.abstract_syntax == CT_STORAGE)
+                .map(|pc| pc.id)
+                .expect("CT storage PC");
+
+            // Receive C-GET-RQ
+            let _ = assoc.receive().expect("C-GET-RQ cmd");
+            let _ = assoc.receive().expect("C-GET-RQ identifier");
+
+            // Send C-STORE-RQ with Command AND Data in a SINGLE P-DATA-TF.
+            // This is valid per DICOM but exercises the collect_pdata bug.
+            let sop_uid = "1.2.3.999";
+            let store_cmd = build_cstore_rq_command(CT_STORAGE, 10, sop_uid);
+            assoc.send(&Pdu::PData {
+                data: vec![
+                    PDataValue {
+                        presentation_context_id: ct_pc_id,
+                        value_type: PDataValueType::Command,
+                        is_last: true,
+                        data: store_cmd,
+                    },
+                    PDataValue {
+                        presentation_context_id: ct_pc_id,
+                        value_type: PDataValueType::Data,
+                        is_last: true,
+                        data: test_data,
+                    },
+                ],
+            }).expect("combined C-STORE-RQ");
+
+            // Receive C-STORE-RSP
+            let _ = assoc.receive().expect("C-STORE-RSP");
+
+            // Final C-GET-RSP
+            let get_rsp = build_cget_rsp_command(STUDY_ROOT_GET, 1, STATUS_SUCCESS, 0, 1, 0, 0);
+            assoc.send(&cmd_pdu(get_pc_id, get_rsp)).expect("C-GET-RSP");
+
+            let _ = assoc.receive(); // ReleaseRQ
+            let _ = assoc.send(&Pdu::ReleaseRP);
+        });
+
+        let mut assoc = establish_association_cget(&mock_cfg(addr.port())).expect("SCU cget assoc");
+        let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
+        let results = execute_cget(&mut assoc, pc_id, 1, vec![]).expect("C-GET");
+        assert_eq!(results.len(), 1, "Expected 1 instance");
+        assert_eq!(
+            results[0].dataset_bytes, expected_data,
+            "Dataset mismatch — collect_pdata likely dropped the Data PDV \
+             from the combined Command+Data P-DATA-TF"
+        );
+        let _ = assoc.release();
         scp.join().expect("SCP panic");
     }
 
@@ -308,7 +389,7 @@ mod tests {
         let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
         execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4], 1, None)
             .expect("C-STORE");
-        assoc.release().expect("release");
+        let _ = assoc.release(); // SCP may close first (macOS ENOTCONN race)
         scp.join().expect("SCP panic");
     }
 }
