@@ -347,7 +347,7 @@ impl PoolLease {
     fn try_reserve_slot(&self) -> bool {
         let share = self.pool.share();
         self.held
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |held| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |held| {
                 (held < share).then_some(held + 1)
             })
             .is_ok()

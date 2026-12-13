@@ -740,7 +740,7 @@ fn deliver_queue<S: Read + Write + CloseSocket>(
         let _ = assoc.abort();
         return;
     }
-    if shared.meter.delivery(|| assoc.release()).is_ok() {
+    if release_completed(&shared.meter.delivery(|| assoc.release())) {
         assoc_meter.set_outcome(AssocOutcome::Released);
     }
 }
@@ -975,13 +975,25 @@ fn store_and_release<S: Read + Write + CloseSocket>(
             note_stored(&sent, assoc_meter);
             sent
         });
-    if meter.delivery(|| assoc.release()).is_ok() {
+    if release_completed(&meter.delivery(|| assoc.release())) {
         assoc_meter.set_outcome(AssocOutcome::Released);
     }
     outcome
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
+
+/// Whether a release completed. dicom-ul returns `Close` only after the peer's
+/// A-RELEASE-RP has arrived, so the release itself is done; on macOS closing the
+/// socket then fails with ENOTCONN when the peer closed first. That still counts
+/// as released. Every other error does not.
+fn release_completed(result: &Result<(), dicom_ul::association::Error>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(dicom_ul::association::Error::Close { source, .. }) => source.kind() == std::io::ErrorKind::NotConnected,
+        Err(_) => false,
+    }
+}
 
 pub(crate) fn extract_scope(obj: &InMemDicomObject, level: &str) -> Option<InstanceId> {
     let study_uid = extract_uid(obj, STUDY_UID_TAG)?;

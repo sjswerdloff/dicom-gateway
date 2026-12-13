@@ -986,7 +986,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
             execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1033,7 +1033,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
             execute_cecho(&mut assoc, 1).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
             (client_pool.available_permits(), client_peers.try_admit(ip).is_some())
         });
 
@@ -1083,7 +1083,7 @@ mod tests {
             let pc_id = find_study_root_pc(&assoc).unwrap();
             let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1110,7 +1110,7 @@ mod tests {
             let mut assoc = establish_association(&scu_cfg(addr.port()), None).unwrap();
             let pc_id = find_study_root_pc(&assoc).unwrap();
             execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1211,7 +1211,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1253,7 +1253,7 @@ mod tests {
             for (i, sop) in ["1.2.3.4.5", "1.2.3.4.6"].into_iter().enumerate() {
                 execute_cstore(&mut assoc, pc_id, &sop_class, sop, dataset.clone().into(), i as u16 + 1, None).unwrap();
             }
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1297,7 +1297,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -2026,7 +2026,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).expect("context accepted");
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
         serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
@@ -2098,7 +2098,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).unwrap();
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", private_instance_bytes().into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         serve_one(listener, &listed, &backend).await;
         scu.join().unwrap();
@@ -2213,7 +2213,7 @@ mod tests {
                 data: command_set(C_CANCEL_RQ, "", 7, false),
             }]}).unwrap();
             execute_cecho(&mut assoc, 2).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         serve_one(listener, &test_config(), &backend).await;
@@ -2887,7 +2887,7 @@ mod pipeline_tests {
             let mut assoc = establish_association_cstore(&scu, &pairs, None).unwrap();
             let pc = find_pc_for_abstract_syntax(&assoc, CT).unwrap();
             execute_cstore(&mut assoc, pc, CT, "1.2.3.10", ct().into(), 1, None).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let store_calls = Arc::new(Mutex::new(Vec::new()));
