@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -17,10 +17,25 @@
 //! parsing and building those command sets purely through raw byte manipulation
 //! so we do not depend on dicom-object for the command layer.
 
+pub mod auth;
 pub mod scp;
 pub mod scu;
 
 use anyhow::{anyhow, Result};
+
+/// Send every PDU as soon as it is written.
+///
+/// DIMSE often writes several small PDUs in a row without waiting for an
+/// answer: a pending C-GET-RSP followed by the next C-STORE-RQ, or the last
+/// pending response followed by the final one. With Nagle's algorithm on, the
+/// second write waits for the peer's delayed ACK — about 40 ms on Linux,
+/// up to 200 ms on Windows — once per association, or once per instance on a
+/// series C-GET. Call on every DIMSE socket, before any TLS wrapping.
+pub(crate) fn disable_nagle(stream: &std::net::TcpStream) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::warn!(error = %e, "Could not disable Nagle's algorithm on a DIMSE socket");
+    }
+}
 
 // ── Command field values ──────────────────────────────────────────────────────
 
@@ -34,6 +49,7 @@ pub const C_STORE_RQ: u16 = 0x0001;
 pub const C_STORE_RSP: u16 = 0x8001;
 pub const C_ECHO_RQ: u16 = 0x0030;
 pub const C_ECHO_RSP: u16 = 0x8030;
+pub const C_CANCEL_RQ: u16 = 0x0FFF;
 
 // ── Status codes ──────────────────────────────────────────────────────────────
 
@@ -53,6 +69,10 @@ pub const STATUS_FAILURE_CANNOT_UNDERSTAND: u16 = 0xC000;
 pub const STATUS_FAILURE: u16 = 0x0110;
 /// Warning – sub-operations complete, one or more failures or warnings.
 pub const STATUS_WARNING_SUBOP_INCOMPLETE: u16 = 0xB000;
+/// Failure – SOP Class not supported.
+pub const STATUS_SOP_CLASS_NOT_SUPPORTED: u16 = 0x0122;
+/// C-MOVE failure – Move Destination unknown.
+pub const STATUS_MOVE_DESTINATION_UNKNOWN: u16 = 0xA801;
 
 // ── Dataset type flags ────────────────────────────────────────────────────────
 
@@ -71,6 +91,17 @@ pub const PATIENT_ROOT_GET: &str = "1.2.840.10008.5.1.4.1.2.1.3";
 pub const STUDY_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.2.2";
 pub const PATIENT_ROOT_MOVE: &str = "1.2.840.10008.5.1.4.1.2.1.2";
 
+/// Whether `uid` is one of the Query/Retrieve information models the SCP
+/// implements. Anything else (Modality Worklist, Composite Instance Root, …)
+/// gets `STATUS_SOP_CLASS_NOT_SUPPORTED` rather than a study-level answer.
+pub fn is_supported_qr_model(uid: &str) -> bool {
+    matches!(
+        uid,
+        STUDY_ROOT_FIND | PATIENT_ROOT_FIND | STUDY_ROOT_GET
+            | PATIENT_ROOT_GET | STUDY_ROOT_MOVE | PATIENT_ROOT_MOVE
+    )
+}
+
 /// Common DICOM storage SOP class UIDs, registered to accept C-STORE sub-ops in C-GET.
 pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.1",       // Computed Radiography Image Storage
@@ -86,8 +117,10 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.6.1",     // Ultrasound Image Storage
     "1.2.840.10008.5.1.4.1.1.7",       // Secondary Capture Image Storage
     "1.2.840.10008.5.1.4.1.1.66",      // RawDataStorage
+    "1.2.840.10008.5.1.4.1.1.7.1",     // Multi-frame Single Bit SC Image Storage
     "1.2.840.10008.5.1.4.1.1.7.2",     // Multi-frame Grayscale Byte SC Image Storage
-    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame True Color SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.3",     // Multi-frame Grayscale Word SC Image Storage
+    "1.2.840.10008.5.1.4.1.1.7.4",     // Multi-frame True Color SC Image Storage
     "1.2.840.10008.5.1.4.1.1.11.1",    // Grayscale Softcopy Presentation State Storage
     "1.2.840.10008.5.1.4.1.1.12.1",    // X-Ray Angiographic Image Storage
     "1.2.840.10008.5.1.4.1.1.12.1.1",  // Enhanced XA Image Storage
@@ -136,9 +169,37 @@ pub const STORAGE_SOP_CLASSES: &[&str] = &[
     "1.2.840.10008.5.1.4.1.1.481.25",  // RTPatientPositionAcquisitionInstructionStorage
     "1.2.840.10008.5.1.4.34.7",        // RTBeamsDeliveryInstructionStorage
     "1.2.840.10008.5.1.4.34.10",       // RTBrachyApplicationSetupDeliveryInstructionsStorage
-    "1.2.840.10008.5.1.4.1.1.11.1",    //Grayscale Softcopy Presentation State Storage
+];
 
-    ];
+/// RT storage SOP classes — all share a tendency toward large attribute values
+/// (DVH Data, pixel data grids) that exceed the Explicit VR 16-bit length limit.
+pub const RT_SOP_CLASSES: &[&str] = &[
+    "1.2.840.10008.5.1.4.1.1.481.1",   // RT Image Storage
+    "1.2.840.10008.5.1.4.1.1.481.2",   // RT Dose Storage
+    "1.2.840.10008.5.1.4.1.1.481.3",   // RT Structure Set Storage
+    "1.2.840.10008.5.1.4.1.1.481.4",   // RTBeamsTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.5",   // RT Plan Storage
+    "1.2.840.10008.5.1.4.1.1.481.6",   // RTBrachyTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.7",   // RTTreatmentSummaryRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.8",   // RTIonPlanStorage
+    "1.2.840.10008.5.1.4.1.1.481.9",   // RTIonBeamsTreatmentRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.10",  // RTPhysicianIntentStorage
+    "1.2.840.10008.5.1.4.1.1.481.11",  // RTSegmentAnnotationStorage
+    "1.2.840.10008.5.1.4.1.1.481.12",  // RTRadiationSetStorage
+    "1.2.840.10008.5.1.4.1.1.481.13",  // CArmPhotonElectronRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.14",  // TomotherapeuticRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.15",  // RoboticArmRadiationStorage
+    "1.2.840.10008.5.1.4.1.1.481.18",  // TomotherapeuticRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.19",  // CArmPhotonElectronRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.20",  // RoboticArmRadiationRecordStorage
+    "1.2.840.10008.5.1.4.1.1.481.21",  // RTRadiationSetDeliveryInstructionStorage
+    "1.2.840.10008.5.1.4.1.1.481.22",  // RTTreatmentPreparationStorage
+    "1.2.840.10008.5.1.4.1.1.481.23",  // EnhancedRTImageStorage
+    "1.2.840.10008.5.1.4.1.1.481.24",  // EnhancedContinuousRTImageStorage
+    "1.2.840.10008.5.1.4.1.1.481.25",  // RTPatientPositionAcquisitionInstructionStorage
+    "1.2.840.10008.5.1.4.34.7",        // RTBeamsDeliveryInstructionStorage
+    "1.2.840.10008.5.1.4.34.10",       // RTBrachyApplicationSetupDeliveryInstructionsStorage
+];
 
 // ── Transfer syntax UIDs ──────────────────────────────────────────────────────
 
@@ -254,6 +315,18 @@ pub fn build_cfind_rsp_command(
     status: u16,
     has_dataset: bool,
 ) -> Vec<u8> {
+    build_cfind_rsp_command_with_comment(sop_class, msg_id, status, has_dataset, None)
+}
+
+/// [`build_cfind_rsp_command`] with an Error Comment `(0000,0902)`, which
+/// tells the SCU why a query failed. LO: cut to 64 characters.
+pub fn build_cfind_rsp_command_with_comment(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    has_dataset: bool,
+    comment: Option<&str>,
+) -> Vec<u8> {
     let dataset_type: u16 = if has_dataset {
         DATASET_PRESENT
     } else {
@@ -267,9 +340,30 @@ pub fn build_cfind_rsp_command(
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id)); // MessageIDBeingRespondedTo
     tail.extend(encode_us_elem(0x0000, 0x0800, dataset_type)); // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status)); // Status
+    if let Some(comment) = comment {
+        tail.extend(encode_lo_elem(0x0000, 0x0902, comment)); // ErrorComment
+    }
 
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32); // CommandGroupLength
     buf.extend(tail);
+    buf
+}
+
+/// Encode an LO element: at most 64 characters, ASCII (the command set has
+/// no character set), space-padded to even length.
+fn encode_lo_elem(group: u16, element: u16, value: &str) -> Vec<u8> {
+    let mut bytes: Vec<u8> = value
+        .chars()
+        .map(|c| if c.is_ascii() && !c.is_ascii_control() && c != '\\' { c as u8 } else { b'?' })
+        .take(64)
+        .collect();
+    if !bytes.len().is_multiple_of(2) {
+        bytes.push(b' ');
+    }
+    let mut buf = Vec::with_capacity(8 + bytes.len());
+    buf.extend_from_slice(&encode_tag(group, element));
+    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+    buf.extend_from_slice(&bytes);
     buf
 }
 
@@ -283,12 +377,33 @@ pub fn build_cget_rsp_command(
     failed: u16,
     warning: u16,
 ) -> Vec<u8> {
+    build_cget_rsp_command_with(sop_class, msg_id, status, [remaining, completed, failed, warning], false, None)
+}
+
+/// [`build_cget_rsp_command`] with what a final response may add: an Error
+/// Comment `(0000,0902)` saying why the C-GET failed (LO: cut to 64
+/// characters), and `has_identifier` announcing the identifier with the Failed
+/// SOP Instance UID List that follows. `counts` are remaining, completed,
+/// failed and warning sub-operations.
+pub fn build_cget_rsp_command_with(
+    sop_class: &str,
+    msg_id: u16,
+    status: u16,
+    counts: [u16; 4],
+    has_identifier: bool,
+    comment: Option<&str>,
+) -> Vec<u8> {
+    let [remaining, completed, failed, warning] = counts;
+    let dataset_type = if has_identifier { DATASET_PRESENT } else { DATASET_NONE };
     let mut tail: Vec<u8> = Vec::new();
     tail.extend(encode_ui_elem(0x0000, 0x0002, sop_class));     // AffectedSOPClassUID
     tail.extend(encode_us_elem(0x0000, 0x0100, C_GET_RSP));     // CommandField
     tail.extend(encode_us_elem(0x0000, 0x0120, msg_id));        // MessageIDBeingRespondedTo
-    tail.extend(encode_us_elem(0x0000, 0x0800, DATASET_NONE));  // CommandDataSetType
+    tail.extend(encode_us_elem(0x0000, 0x0800, dataset_type));  // CommandDataSetType
     tail.extend(encode_us_elem(0x0000, 0x0900, status));        // Status
+    if let Some(comment) = comment {
+        tail.extend(encode_lo_elem(0x0000, 0x0902, comment));   // ErrorComment
+    }
     tail.extend(encode_us_elem(0x0000, 0x1020, remaining));     // NumberOfRemainingSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1021, completed));     // NumberOfCompletedSuboperations
     tail.extend(encode_us_elem(0x0000, 0x1022, failed));        // NumberOfFailedSuboperations
@@ -297,6 +412,37 @@ pub fn build_cget_rsp_command(
     let mut buf = encode_ul_elem(0x0000, 0x0000, tail.len() as u32);
     buf.extend(tail);
     buf
+}
+
+#[cfg(test)]
+mod cget_rsp_tests {
+    use super::*;
+
+    /// Every multi-frame Secondary Capture class is negotiable — a missing
+    /// one was refused at association time and its instances could not be
+    /// retrieved — and no class is listed twice, which would propose it twice.
+    #[test]
+    fn the_storage_classes_hold_every_multi_frame_sc_class_once() {
+        for n in 1..=4 {
+            let uid = format!("1.2.840.10008.5.1.4.1.1.7.{n}");
+            assert!(STORAGE_SOP_CLASSES.contains(&uid.as_str()), "{uid} missing");
+        }
+        let mut seen = std::collections::HashSet::new();
+        for uid in STORAGE_SOP_CLASSES {
+            assert!(seen.insert(uid), "{uid} listed twice");
+        }
+    }
+
+    #[test]
+    fn a_final_c_get_rsp_carries_its_comment_and_announces_its_identifier() {
+        let plain = DimseCommand::parse(&build_cget_rsp_command("1.2", 7, 0xC000, 0, 0, 1, 0)).unwrap();
+        assert_eq!(plain.dataset_type, DATASET_NONE);
+
+        let bytes = build_cget_rsp_command_with("1.2", 7, 0xC000, [0, 0, 1, 0], true, Some("why"));
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!((cmd.status, cmd.message_id_resp, cmd.dataset_type), (0xC000, 7, DATASET_PRESENT));
+        assert!(bytes.windows(4).any(|w| w == b"why "), "Error Comment, padded to even length");
+    }
 }
 
 /// Build a C-MOVE-RSP command set.
@@ -448,6 +594,36 @@ mod tests {
         assert_eq!(cmd.message_id_resp, 1);
         assert_eq!(cmd.status, STATUS_SUCCESS);
         assert!(!cmd.has_dataset());
+    }
+
+    #[test]
+    fn cfind_rsp_carries_an_error_comment() {
+        let bytes = build_cfind_rsp_command_with_comment(
+            STUDY_ROOT_FIND, 3, STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+            Some("(300C,0060) needs SeriesInstanceUID or SOPInstanceUID in the query"),
+        );
+        let cmd = DimseCommand::parse(&bytes).unwrap();
+        assert_eq!(cmd.status, STATUS_FAILURE_CANNOT_UNDERSTAND);
+        let group_length = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        assert_eq!(group_length, bytes.len() - 12);
+        let comment = [0x00, 0x00, 0x02, 0x09];
+        let at = bytes.windows(4).position(|w| w == comment).expect("Error Comment present");
+        let len = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        assert!(len <= 64 && len.is_multiple_of(2));
+        assert!(bytes[at + 8..].starts_with(b"(300C,0060) needs"));
+    }
+
+    #[test]
+    fn dimse_sockets_send_without_nagle_delay() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (accepted, _) = listener.accept().unwrap();
+        assert!(!accepted.nodelay().unwrap(), "Nagle is on by default");
+
+        disable_nagle(&accepted);
+        disable_nagle(&client);
+        assert!(accepted.nodelay().unwrap());
+        assert!(client.nodelay().unwrap());
     }
 
     #[test]

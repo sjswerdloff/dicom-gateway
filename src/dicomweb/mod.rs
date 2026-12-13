@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -13,4 +13,8 @@
 //! DICOMWeb sub-modules: client (backend) and server (frontend).
 
 pub mod client;
+pub mod json;
+pub mod media;
+pub(crate) mod part10;
+pub mod part10_read;
 pub mod server;

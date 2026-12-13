@@ -1,6 +1,14 @@
-[scp]
-# AE title this broker advertises
-ae_title = "DICOM-BROKER"
+# Name of this instance, shown on its web pages next to the file name.
+#name = "Test archive"
+
+[frontend]
+mode = "both"
+#mode = "dicom_web"
+#mode = "dimse"
+
+[frontend.scp]
+# AE title this gateway advertises
+ae_title = "DICOM-GATEWAY"
 # Listen address
 host = "0.0.0.0"
 # DICOM listen port
@@ -8,15 +16,34 @@ port = 11112
 # Maximum PDU size in bytes (0 = use default)
 max_pdu_length = 4194304
 max_associations = 200
-
-[frontend]
-mode = "both"
-#mode = "dicom_web"
-#mode = "dimse"
+# Private/vendor storage SOP Class UIDs to accept on top of the built-in set.
+#extra_sop_classes = ["1.2.826.0.1.3680043.2.1234.5.1"]
+# Accept any abstract syntax a peer proposes, listed or not. Services the
+# gateway does not implement are then refused per request (status 0122H, or an
+# A-ABORT for DIMSE-N) instead of at negotiation.
+#accept_unknown_sop_classes = false
+# Parallel C-STORE associations a C-MOVE opens to its destination. Extra ones
+# open only while instances queue up. A move destination may override it with
+# max_associations.
+#cmove_associations = 5
+# DIMSE services to switch off, e.g. to act like a PACS without C-GET:
+# "c_echo", "c_find", "c_get", "c_move", "c_store". All are on by default.
+#disabled_services = ["c_get"]
+# Pipelines (alpha): extra AE titles whose instances run through a Rhai
+# script on their way to the backend. Other AE titles are not affected.
+# See doc/manual/11_pipelines.md and pipelines/examples/.
+#[[frontend.scp.pipelines]]
+#ae_title = "ADD-SUFFIX"
+#script   = "pipelines/examples/append_series_description.rhai"
+#files    = "pipelines/files"        # the only folder load() may read
+#[frontend.scp.pipelines.params]
+#suffix   = " [via gateway]"
 
 [frontend.dicomweb]
 bind_addr = "0.0.0.0:5136"
 path = "/dicomweb"
+# DICOMweb services to switch off: "qido", "wado", "stow", "send_rs".
+#disabled_services = ["stow"]
 
 [backend]
 mode = "archive"
@@ -24,16 +51,34 @@ mode = "archive"
 [dicomweb]
 # Base URL of the DICOMWeb server (no trailing slash)
 base_url = "http://localhost:58301/dicomweb/v1"
+# Services the gateway does not use toward this server: "qido", "wado", "stow".
+#disabled_services = ["qido"]
 
 [archive]
 dir = "./dicom-archive"
 accept_any_aet = false
+# Non-standard {mount}/changes feed: a monotonic change log a client polls with
+# a cursor ("what arrived since seq N?") instead of re-running QIDO. Only served
+# by the local archive backend, and inside the same auth layer as QIDO.
+#changes = true
+# Change-log entries to keep; 0 is unbounded. A client offline longer than this
+# window is told to do a full refresh rather than trust its cursor.
+#changes_retain = 100000
+# Archive browser: a page on its own port that searches the archive by patient
+# name or ID (QIDO-RS), shows patient → study → series → instance, and sends
+# the selected entry to a typed target — AET@host:port by C-STORE, or a
+# DICOMweb service root http(s)://host:port/path by STOW-RS.
+# A TEST FEATURE: there is no login and no TLS. Anyone who can reach the
+# address can read every study and send it anywhere the gateway can reach, so
+# keep it on loopback.
+#browser = false
+#browser_bind_addr = "127.0.0.1:8090"
 
 [[archive.allowed_callers]]
 #aet = "MODALITY1"
 #ip  = "127.0.0.1"
 
-# C-MOVE destinations: each entry maps an AE title to the host/port the broker
+# C-MOVE destinations: each entry maps an AE title to the host/port the gateway
 # will connect to when forwarding C-MOVE sub-operations (C-STORE SCU).
 # Add one [[move_destinations]] block per destination AE.
 #
@@ -41,14 +86,82 @@ accept_any_aet = false
 # ae_title = "WORKSTATION"
 # host = "192.168.1.20"
 # port = 11112
+# Parallel C-STORE associations (default: [frontend.scp] cmove_associations):
+# max_associations = 1
 # Optional DICOM-TLS (presence of tls_server_name enables TLS):
 # tls_server_name = "workstation.example.org"
-# tls_ca_cert    = "/etc/dicom-broker/ca.pem"
-# tls_client_cert = "/etc/dicom-broker/cert.pem"
-# tls_client_key  = "/etc/dicom-broker/key.pem"
+# tls_ca_cert    = "/etc/dicom-gateway/ca.pem"
+# tls_client_cert = "/etc/dicom-gateway/cert.pem"
+# tls_client_key  = "/etc/dicom-gateway/key.pem"
 
 [log]
 # Minimum log level: trace, debug, info, warn, error
 level = "info"
-# Log file path. Omit or leave empty to log to stdout only.
-file = "dicom-broker.log"
+# Write logs to <date>_<time>_<config_name>.log. A new file is started on each
+# startup and whenever the current one reaches max_file_size.
+file = true
+# Log directory. A relative path resolves against the directory holding THIS
+# file, not the process working directory — a service started by systemd or the
+# Windows SCM inherits a working directory unrelated to the deployment folder.
+#dir = "logs"
+# Start a new file once the current one reaches this size. Accepts "10MB",
+# "512KB" or a plain byte count; 0 keeps one file per start, however large.
+max_file_size = "10MB"
+# Delete this instance's log files once they are older than this many days.
+# 0 keeps them forever. Pruning runs at startup and after every rotation.
+retain_days = 30
+# Cap on files kept per instance, applied after retain_days; 0 disables it.
+# Without it the age limit alone does not bound disk usage — a debug-level
+# instance can roll many files a day, all of them inside the age window.
+max_files = 100
+
+[observe]
+# Expose a local endpoint carrying live state (active associations, counters,
+# recent transfers, the in-memory log ring) for `dicom-gateway attach` and the
+# tray application.
+#   unix:    <config dir>/.dicom-gateway-<name>.sock, mode 0600
+#   windows: \\.\pipe\dicom-gateway-<name>
+enabled = true
+# The endpoint carries transfer metadata (study/series/SOP UIDs, peer AE
+# titles), so it is read-only by default. Enabling this permits deleting FHIR
+# subscriptions through it.
+allow_control = false
+# One further principal admitted to the endpoint, for when the service runs
+# under a different account than the operator observing it.
+#   unix:    a group, granted read access (mode 0640 instead of 0600)
+#   windows: an account, a group or a SID, added to the pipe's DACL with
+#            read/write access to the byte stream and nothing more.  Defaults
+#            to the owner of this file, because the SCM runs every service as
+#            LocalSystem while the tray and `attach` never elevate.
+#group = "dicom-operators"
+#group = 'DOMAIN\operator'      # windows
+
+[admin]
+# Serve this instance's live state as a web page: the same associations,
+# counters, transfers and log ring the terminal UI shows, fed by the same
+# snapshot.  Each instance serves its own page on its own port, so several
+# gateways in one folder stay independently observable.
+enabled = false
+# Loopback by default.  The page carries the same transfer metadata the observe
+# endpoint restricts to the owning user, so a non-loopback address is refused
+# unless admin.tls_cert/tls_key and an [[admin.users]] account are configured.
+bind_addr = "127.0.0.1:8443"
+# Certificate for the admin listener.  Setting both of these is what makes the
+# listener HTTPS; with neither it serves plain HTTP.  The [frontend] certificate
+# is deliberately NOT inherited — otherwise enabling the UI on a TLS-configured
+# instance would silently change the scheme, and a browser sent to http:// on a
+# TLS port is answered with an unreadable TLS alert.  The startup log prints the
+# URL to open, scheme included.
+#tls_cert = "certs/admin.pem"
+#tls_key  = "certs/admin-key.pem"
+# Demand a client certificate too, verified against frontend.tls_client_ca.
+#require_client_cert = false
+#session_ttl_minutes = 60
+# Administrator accounts.  These are NOT the [auth] JWT clients: those are
+# AE-title-scoped credentials for moving data, these are people who administer
+# the gateway.  Configuring any account makes the UI require a login, loopback
+# included; with none, access is decided by who can reach the loopback socket.
+# Mint a hash with:  dicom-gateway admin passwd operator
+#[[admin.users]]
+#name = "operator"
+#password_hash = "$argon2id$v=19$m=19456,t=2,p=1$..."

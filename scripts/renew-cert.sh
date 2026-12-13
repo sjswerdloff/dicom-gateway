@@ -1,19 +1,23 @@
 #!/bin/bash
 #
-# EST Certificate Renewal for dicom-broker
+# EST Certificate Renewal for dicom-gateway (formerly dicom-broker)
 #
-# Checks the broker's TLS certificate and renews it via EST /simplereenroll
+# Checks the gateway's TLS certificate and renews it via EST /simplereenroll
 # before it expires. Intended to run as a daily cron job or systemd timer.
 #
-# The broker's config file watcher detects the updated cert files and
-# automatically restarts with the new certificate — no manual intervention.
+# The gateway reads its certificate at start-up only; it has no file watcher.
+# So after installing a renewed certificate this script restarts the service with
+#   dicom-gateway --config "$GATEWAY_CONFIG" service restart --scope "$SERVICE_SCOPE"
+# Without GATEWAY_CONFIG it installs the certificate, says it is NOT in use yet, and exits 2.
 #
 # Usage: ./renew-cert.sh [--force]
+# Exit: 0 nothing to do, or renewed and the service restarted; 1 error (nothing installed, or
+#       the restart failed: the new certificate is installed but not in use); 2 installed, restart needed.
 #
 # Configuration: edit the variables below or set them as environment variables.
 #
 # Cron example (daily at 3am):
-#   0 3 * * * /opt/dicom-broker/scripts/renew-cert.sh >> /var/log/dicom-broker-renew.log 2>&1
+#   0 3 * * * GATEWAY_CONFIG=/etc/dicom-gateway/gateway.toml /opt/dicom-gateway/scripts/renew-cert.sh >> /var/log/dicom-gateway-renew.log 2>&1
 #
 
 set -euo pipefail
@@ -27,11 +31,16 @@ EST_SERVER="${EST_SERVER:-https://est-server:8443}"
 EST_USERNAME="${EST_USERNAME:-device1}"
 EST_PASSWORD="${EST_PASSWORD:-}"
 
-# Certificate paths (must match dicom-broker config.toml)
-CERT_DIR="${CERT_DIR:-/etc/dicom-broker/certs}"
+# Certificate paths (must match the TLS paths in the gateway's config file)
+CERT_DIR="${CERT_DIR:-/etc/dicom-gateway/certs}"
 CERT_FILE="${CERT_DIR}/adapter.crt"
 KEY_FILE="${CERT_DIR}/adapter.key"
 CA_FILE="${CERT_DIR}/ca-trust.pem"
+
+# The gateway: its config file (the one the service was installed with), binary, and service scope
+GATEWAY_CONFIG="${GATEWAY_CONFIG:-}"
+GATEWAY_BIN="${GATEWAY_BIN:-dicom-gateway}"
+SERVICE_SCOPE="${SERVICE_SCOPE:-system}"   # user or system, as given to 'service install'
 
 # Renew when certificate expires within this many seconds (default: 30 days)
 RENEW_THRESHOLD="${RENEW_THRESHOLD:-2592000}"
@@ -141,4 +150,15 @@ mv "${CERT_FILE}.tmp" "$CERT_FILE"
 NEW_EXPIRY=$(openssl x509 -in "$CERT_FILE" -enddate -noout | cut -d= -f2)
 NEW_SERIAL=$(openssl x509 -in "$CERT_FILE" -serial -noout | cut -d= -f2)
 log "Renewed certificate installed: serial=$NEW_SERIAL, expires=$NEW_EXPIRY"
-log "Broker config watcher will pick up the change and restart automatically"
+if [ -z "$GATEWAY_CONFIG" ]; then
+    log "WARNING: GATEWAY_CONFIG is not set, so the service was NOT restarted."
+    log "The new certificate is installed but NOT in use until the gateway restarts:"
+    log "  $GATEWAY_BIN --config <its config file> service restart --scope $SERVICE_SCOPE"
+    exit 2
+fi
+if restart_out=$("$GATEWAY_BIN" --config "$GATEWAY_CONFIG" service restart --scope "$SERVICE_SCOPE" 2>&1); then
+    log "Gateway restarted with the new certificate ($GATEWAY_CONFIG, scope $SERVICE_SCOPE)"
+else
+    log "ERROR: the restart failed; the new certificate is installed but NOT in use: $restart_out" >&2
+    exit 1
+fi
