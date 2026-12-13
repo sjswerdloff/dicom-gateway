@@ -6,8 +6,8 @@
     Checks the gateway's TLS certificate and renews it via EST /simplereenroll
     before it expires. Intended to run as a scheduled task (Task Scheduler).
 
-    The gateway reads its certificate at start-up only; it has no file watcher.
-    So after installing a renewed certificate this script restarts the service with
+    The gateway watches only its config file (it restarts when that file changes), not the
+    certificate files, so a renewed certificate is not in use until the service restarts. So after installing a renewed certificate this script restarts the service with
       dicom-gateway.exe --config <GatewayConfig> service restart --scope <ServiceScope>
     Without -GatewayConfig it installs the certificate, says it is NOT in use yet, and exits 2.
 

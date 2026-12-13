@@ -2,7 +2,7 @@
 
 ## How It Works
 
-dicom-gateway reads its certificate at start-up only. It does not watch its config or certificate files. So an external script (or a future built-in module) replaces the cert file and then restarts the service through the gateway's own command, `dicom-gateway --config <file> service restart --scope <user|system>`. A renewal that cannot restart leaves the old certificate in use, and the scripts exit 2 and say so.
+dicom-gateway watches only its config file (it restarts when that file changes, polling every 2 s), not the certificate files, so a renewed certificate is not in use until the service restarts. So an external script (or a future built-in module) replaces the cert file and then restarts the service through the gateway's own command, `dicom-gateway --config <file> service restart --scope <user|system>`. A renewal that cannot restart leaves the old certificate in use, and the scripts exit 2 and say so.
 
 The renewal uses EST (RFC 7030) `/simplereenroll` — the same protocol the EST adapter serves.
 
@@ -136,8 +136,8 @@ pub fn spawn_renewal_watcher(config: RenewalConfig) {
                 Ok(renewed) => {
                     if renewed {
                         tracing::info!("Certificate renewed via EST");
-                        // The gateway has no config watcher: reload the TLS
-                        // acceptor here, or restart the service, or the old cert stays in use
+                        // The gateway watches its config file, never the certs: reload
+                        // the TLS acceptor here or restart the service, or the old cert stays in use
                     }
                 }
                 Err(e) => {
@@ -197,4 +197,4 @@ x509-parser = "0.16"        # cert expiry parsing
 - **Single binary deployment**: no `openssl` CLI, no scripts, no cron/Task Scheduler
 - **Zero-touch renewal**: the gateway manages its own certificate lifecycle
 - **Same config file**: renewal settings live next to TLS settings in `config.toml`
-- **Graceful restart**: needs building. There is no config watcher today, so the module must reload TLS or restart the service itself
+- **Graceful restart**: needs building. The config watcher never looks at the certificate files, so the module must reload TLS or restart the service itself (touching the config file is an existing restart path, but an explicit restart is clearer)
