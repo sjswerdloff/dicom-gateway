@@ -243,7 +243,7 @@ openssl req -x509 -newkey rsa:4096 -days 365 -nodes \
   -addext "subjectAltName=IP:127.0.0.1,DNS:dicom-gateway.example.org"
 ```
 
-> _**[Screenshot needed]** — Tray: the Certificate dialog with subject fields, subject alternative names and the listener checkboxes._
+![Certificate dialog](images\certificate_dialog.png)
 
 ## Trusting a backend's certificate
 

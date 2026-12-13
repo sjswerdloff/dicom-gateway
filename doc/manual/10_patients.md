@@ -4,7 +4,7 @@ The admin UI's **Patients** page lists the patients in the local archive and let
 
 Open it from the dashboard's **Patients** link, or at `/patients` on the instance's admin UI. The page exists only with the local archive backend; a proxy gateway does not own its data.
 
-> _**[Screenshot needed]** — Admin UI, Patients page: the patient list with one patient expanded to its studies, and the History below._
+![Patients UI](images\web_ui_patients.png)
 
 ---
 

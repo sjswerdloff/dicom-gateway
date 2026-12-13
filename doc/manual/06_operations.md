@@ -15,7 +15,7 @@ The TUI shows:
 
 The TUI refreshes every 2 seconds. Press `Ctrl-C` to stop the gateway.
 
-> _**[Screenshot needed]** — TUI: active associations panel with a running C-MOVE operation and transfer counters._
+1[TUI](images\gateway_tui.png)
 
 ---
 
