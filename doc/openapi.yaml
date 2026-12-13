@@ -1,11 +1,16 @@
 openapi: "3.0.0"
 
 info:
-  title: DICOM Broker DICOMweb API
+  title: DICOM Gateway DICOMweb API
   version: "1.0"
   description: >
-    DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS) that proxies requests to a
-    DICOM archive via DIMSE. Implements a subset of DICOM PS3.18.
+    DICOMweb facade (QIDO-RS, WADO-RS, STOW-RS, SEND-RS) that proxies
+    requests to a DICOM archive via DIMSE or another DICOMweb server.
+    Implements a subset of DICOM PS3.18 and Supplement 248 (SEND-RS).
+    Authentication is optional: when the `[auth]` section is present in the
+    gateway configuration, all DICOMWeb endpoints require an
+    `Authorization: Bearer <token>` header. When `[auth]` is absent, all
+    requests are accepted without a token.
   license:
     name: MIT
 
@@ -14,15 +19,134 @@ servers:
     description: Default mount path (configurable)
 
 tags:
+  - name: Capabilities
+    description: HTTP OPTIONS per PS3.18 §8.9 and Annex H
   - name: QIDO-RS
     description: Query Based on ID for DICOM Objects (PS3.18 §6.7)
   - name: WADO-RS
     description: Web Access to DICOM Objects (PS3.18 §6.5)
   - name: STOW-RS
     description: Store Over the Web (PS3.18 §6.6)
+  - name: SEND-RS
+    description: Send Transaction — server-side push to a STOW-RS destination (Supplement 248)
+  - name: Delete
+    description: >
+      Non-standard extension (not part of DICOM PS3.18): delete studies,
+      series, or instances. Local archive backend only, gated by
+      `[archive] allow_delete`.
+  - name: Changes
+    description: >
+      Non-standard extension (not part of DICOM PS3.18): a monotonic change
+      log a client polls with a cursor instead of re-running QIDO. Local
+      archive backend only, gated by `[archive] changes`.
   - name: Health
+  - name: Admin
+    description: >
+      Served on the admin listener (`[admin] bind_addr`), not under the
+      DICOMweb mount path. Machine API for a token rotator script: takes no
+      session login and no CSRF header, and relies on the listener's binding,
+      TLS and `require_client_cert` alone.
+
+security:
+  - BearerAuth: []
 
 paths:
+  /:
+    options:
+      summary: Service capabilities (PS3.18 §8.9)
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
+
+  /capabilities:
+    get:
+      summary: Service capabilities (convenience alias for OPTIONS /)
+      description: >
+        Returns the same document as `OPTIONS /`, for clients and proxies that
+        handle `OPTIONS` poorly. A convenience alias — the PS3.18 §8.9 Retrieve
+        Capabilities transaction is the `OPTIONS` form.
+      tags: [Capabilities]
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /changes:
+    get:
+      summary: Poll the archive change log (non-standard extension)
+      description: >
+        Returns changes recorded after `since`. Available only on the local
+        archive backend when `[archive] changes` is enabled; other backends
+        answer 404. Omitting `since` returns no changes and the current head,
+        which is how a client establishes a cursor without replaying history.
+        `last` is the client's next `since`. `truncated` means changes in the
+        requested range were lost — to retention or to a dropped event — and
+        the client must do a full refresh rather than trust its cursor.
+      tags: [Changes]
+      parameters:
+        - name: since
+          in: query
+          description: >
+            Return changes with a higher `seq`. Absent means "report the
+            current head and no changes".
+          schema:
+            type: integer
+            format: int64
+            minimum: 0
+          example: 4200
+        - name: limit
+          in: query
+          description: Maximum entries returned; capped server-side at 1000. Ignored at `level=patient` and `level=series`.
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: patient
+          in: query
+          description: Exact match on PatientID. Absent means all patients.
+          schema:
+            type: string
+        - name: level
+          in: query
+          description: >
+            `instance` returns the raw log; `patient` collapses it to the set
+            of patients touched, which is what a client maintaining a patient
+            list needs; `series` collapses to the distinct
+            (patient, study, series) triples, which is what a client showing a
+            tree needs in order to mark where something changed. The accepted
+            values are advertised in the capabilities document under
+            `changes.CHANGES-RS.levels`.
+          schema:
+            type: string
+            enum: [instance, patient, series]
+            default: instance
+      responses:
+        "200":
+          description: Changes since the cursor (possibly none)
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: "#/components/schemas/InstanceChanges"
+                  - $ref: "#/components/schemas/PatientChanges"
+                  - $ref: "#/components/schemas/SeriesChanges"
+        "400":
+          description: Unparseable `since` or `limit`, or unknown `level`
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: Archive backend not running, or the feed disabled in config
+
   /health:
     get:
       summary: Health check
@@ -34,6 +158,8 @@ paths:
             application/dicom+json:
               schema:
                 $ref: "#/components/schemas/HealthOk"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "503":
           description: Backend unreachable
           content:
@@ -41,7 +167,90 @@ paths:
               schema:
                 $ref: "#/components/schemas/HealthError"
 
+  /api/backend/auth-token:
+    servers:
+      - url: /
+        description: Admin listener (`[admin] bind_addr`, default 127.0.0.1:8090)
+    description: >
+      The relaying backend's fallback Bearer token — the one presented when a
+      client brings no credential of its own (`auth_token` in
+      `[dicomweb_client]` or `[dimse_client]`). A runtime token replaces it
+      without a restart, is kept in memory only, and is never echoed back:
+      answers carry a fingerprint instead. Served only with
+      `[admin] allow_token_api = true`; otherwise every method answers `404`.
+    get:
+      summary: Report the current fallback token
+      operationId: getBackendAuthToken
+      tags: [Admin]
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
+    put:
+      summary: Replace the fallback token
+      description: >
+        Takes effect on the next request, including the backend health check.
+        Idle pooled DIMSE associations opened with the old token are released;
+        operations under way finish on it. A client presenting its own
+        credential is still relayed unchanged.
+      operationId: putBackendAuthToken
+      tags: [Admin]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/TokenUpdate"
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "400":
+          description: >
+            Empty token, one containing whitespace or control characters, or
+            one longer than 65 535 bytes. The previous token stays in use.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AdminError"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
+    delete:
+      summary: Drop the runtime token
+      description: >
+        The `config.toml` value, if any, applies again (`source` becomes
+        `config`, or `none` when no `auth_token` is configured).
+      operationId: deleteBackendAuthToken
+      tags: [Admin]
+      security: []
+      responses:
+        "200":
+          $ref: "#/components/responses/TokenStatus"
+        "404":
+          $ref: "#/components/responses/TokenApiDisabled"
+        "409":
+          $ref: "#/components/responses/NoRelayingBackend"
+
   /studies:
+    options:
+      summary: Capabilities for /studies
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, POST, OPTIONS"
     get:
       summary: Search for studies
       tags: [QIDO-RS]
@@ -56,6 +265,8 @@ paths:
         - $ref: "#/components/parameters/StudyInstanceUID"
         - $ref: "#/components/parameters/StudyID"
         - $ref: "#/components/parameters/StudyDescription"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching studies (empty array if none found)
@@ -65,6 +276,8 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
@@ -80,12 +293,16 @@ paths:
             schema:
               type: object
               description: >
-                Multipart body where each part is a DICOM file.
-                The Content-Type header must include
-                `type="application/dicom"` and a `boundary` parameter.
+                Multipart body. With `type="application/dicom"` each part is
+                a DICOM Part 10 file. With `type="application/dicom+json"`
+                the JSON parts (`application/dicom+json`) hold arrays of
+                datasets and the other parts are their bulk data, named by
+                `Content-Location` and matched to the datasets'
+                `BulkDataURI`s; each instance is converted to Part 10 before
+                it is stored. Any other `type` is answered 415.
             encoding:
               part:
-                contentType: application/dicom
+                contentType: application/dicom, application/dicom+json, application/octet-stream
       responses:
         "200":
           description: All instances stored successfully
@@ -101,16 +318,34 @@ paths:
                 $ref: "#/components/schemas/StowResponse"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "409":
           description: All instances failed to store
           content:
             application/dicom+json:
               schema:
                 $ref: "#/components/schemas/StowResponse"
+        "415":
+          description: The multipart `type` is neither application/dicom nor application/dicom+json
         "500":
           $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}/series
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Search for series within a study
       tags: [QIDO-RS]
@@ -121,6 +356,9 @@ paths:
         - $ref: "#/components/parameters/SeriesNumber"
         - $ref: "#/components/parameters/SeriesDescription"
         - $ref: "#/components/parameters/PerformedProcedureStepStartDate"
+        - $ref: "#/components/parameters/PerformedProcedureStepStartTime"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching series (empty array if none found)
@@ -130,12 +368,28 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve all instances in a study
       tags: [WADO-RS]
@@ -152,12 +406,52 @@ paths:
           description: Study found but contains no instances
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete all instances in a study (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+      responses:
+        "200":
+          description: Instances deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}:
+    options:
+      summary: Capabilities for /studies/{studyInstanceUID}/series/{seriesInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve all instances in a series
       tags: [WADO-RS]
@@ -175,12 +469,54 @@ paths:
           description: Series found but contains no instances
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete all instances in a series (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled. Both path UIDs
+        must match; a wrong study UID deletes nothing.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+      responses:
+        "200":
+          description: Instances deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances:
+    options:
+      summary: Capabilities for .../instances
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Search for instances within a series
       tags: [QIDO-RS]
@@ -190,6 +526,8 @@ paths:
         - $ref: "#/components/parameters/SOPClassUID"
         - $ref: "#/components/parameters/SOPInstanceUID"
         - $ref: "#/components/parameters/InstanceNumber"
+        - $ref: "#/components/parameters/IncludeField"
+        - $ref: "#/components/parameters/AnyAttribute"
       responses:
         "200":
           description: Matching instances (empty array if none found)
@@ -199,12 +537,30 @@ paths:
                 $ref: "#/components/schemas/DicomDatasetArray"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
 
   /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}:
+    options:
+      summary: Capabilities for .../instances/{sopInstanceUID}
+      tags: [Capabilities]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - $ref: "#/components/parameters/AcceptCapabilities"
+      responses:
+        "200":
+          $ref: "#/components/responses/CapabilitiesResponse"
+          headers:
+            Allow:
+              schema:
+                type: string
+                example: "GET, OPTIONS"
     get:
       summary: Retrieve a single DICOM instance
       tags: [WADO-RS]
@@ -223,13 +579,426 @@ paths:
           description: Instance not found
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
         "500":
           $ref: "#/components/responses/InternalServerError"
         "503":
           $ref: "#/components/responses/ServiceUnavailable"
+    delete:
+      summary: Delete a single instance (non-standard extension)
+      description: >
+        Not part of DICOM PS3.18. Available only with the local archive
+        backend when `[archive] allow_delete` is enabled. All three path
+        UIDs must match; a wrong study or series UID deletes nothing.
+      tags: [Delete]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+      responses:
+        "200":
+          description: Instance deleted
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/DeleteResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No matching instances
+        "405":
+          description: Deletion disabled or unsupported by the backend
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/metadata:
+    get:
+      summary: Metadata of every instance in a study
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No instances in scope
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/metadata:
+    get:
+      summary: Metadata of every instance in a series
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No instances in scope
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/metadata:
+    get:
+      summary: Metadata of one instance
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+      responses:
+        "200":
+          $ref: "#/components/responses/Metadata"
+        "204":
+          description: No such instance
+        "406":
+          description: The Accept header admits no JSON
+        "500":
+          $ref: "#/components/responses/InternalServerError"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/bulkdata/{tagPath}:
+    get:
+      summary: One bulk data value of an instance
+      description: >
+        The target of a `BulkDataURI` from `/metadata`. Encapsulated pixel
+        data is returned as its frames, one part each.
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - name: tagPath
+          in: path
+          required: true
+          description: >
+            `7FE00010` at top level; `00540016/0/00181072` inside a sequence
+            item (tag / item index / tag).
+          schema:
+            type: string
+      responses:
+        "200":
+          $ref: "#/components/responses/BulkData"
+        "400":
+          description: Not a tag path
+        "404":
+          description: No such instance, or no bulk data at that path
+        "406":
+          $ref: "#/components/responses/BulkNotAcceptable"
+        "501":
+          description: Through a DIMSE backend without `[dimse_client] retrieve_cache`
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/{sopInstanceUID}/frames/{frameList}:
+    get:
+      summary: Frames of an instance's pixel data, as stored
+      tags: [WADO-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/SOPInstanceUIDPath"
+        - name: frameList
+          in: path
+          required: true
+          description: Comma-separated frame numbers, starting at 1
+          schema:
+            type: string
+            example: "1,2,3"
+      responses:
+        "200":
+          $ref: "#/components/responses/BulkData"
+        "400":
+          description: A frame number is 0 or not a number
+        "404":
+          description: No such instance or frame
+        "406":
+          $ref: "#/components/responses/BulkNotAcceptable"
+        "501":
+          description: Through a DIMSE backend without `[dimse_client] retrieve_cache`
+
+  /bulkdata-relay/{rest}:
+    get:
+      summary: Bulk data of a DICOMweb backend, relayed (non-standard)
+      description: >
+        `/metadata` passed through from a DICOMweb backend has every
+        `BulkDataURI` on the backend's `base_url` rewritten to this route,
+        so a browser never needs to reach the backend. The request is sent
+        to `base_url` + `rest` with the caller's token and answered as the
+        backend answered. `rest` with an empty, `.` or `..` segment is 400.
+        Only a DICOMweb backend has such URIs; every other backend answers 404.
+      tags: [WADO-RS]
+      parameters:
+        - name: rest
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The backend's answer
+        "400":
+          description: The path climbs out of the backend's base URL
+        "404":
+          description: Not a DICOMweb backend, or not found there
+
+  /studies/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all studies matching the filter
+      description: >
+        Supplement 248 SEND-RS. The gateway finds matching instances, retrieves
+        them, and delivers them to the `destination` STOW-RS URL asynchronously.
+        Returns 202 Accepted immediately; poll the GET endpoint for progress.
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/StudyDate"
+        - $ref: "#/components/parameters/StudyTime"
+        - $ref: "#/components/parameters/AccessionNumber"
+        - $ref: "#/components/parameters/ModalitiesInStudy"
+        - $ref: "#/components/parameters/ReferringPhysicianName"
+        - $ref: "#/components/parameters/PatientName"
+        - $ref: "#/components/parameters/PatientID"
+        - $ref: "#/components/parameters/StudyInstanceUID"
+        - $ref: "#/components/parameters/StudyID"
+        - $ref: "#/components/parameters/StudyDescription"
+      responses:
+        "202":
+          description: >
+            Transaction registered; delivery is running asynchronously.
+            `Retry-After: 30` header is included.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (studies scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: >
+            Transaction still running. `Retry-After: 30` header is included.
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
+
+  /studies/{studyInstanceUID}/series/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all series within a study
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/Modality"
+        - $ref: "#/components/parameters/SeriesInstanceUID"
+        - $ref: "#/components/parameters/SeriesNumber"
+        - $ref: "#/components/parameters/SeriesDescription"
+        - $ref: "#/components/parameters/PerformedProcedureStepStartDate"
+      responses:
+        "202":
+          description: Transaction registered; delivery running asynchronously
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (series scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: Transaction still running
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
+
+  /studies/{studyInstanceUID}/series/{seriesInstanceUID}/instances/send-requests/{transactionUID}:
+    post:
+      summary: Start a Send Transaction for all instances within a series
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+        - $ref: "#/components/parameters/Destination"
+        - $ref: "#/components/parameters/SOPClassUID"
+        - $ref: "#/components/parameters/SOPInstanceUID"
+        - $ref: "#/components/parameters/InstanceNumber"
+      responses:
+        "202":
+          description: Transaction registered; delivery running asynchronously
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          description: A non-expired transaction with the same Transaction UID already exists
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  error:
+                    type: string
+    get:
+      summary: Check the result of a Send Transaction (instances scope)
+      tags: [SEND-RS]
+      parameters:
+        - $ref: "#/components/parameters/StudyInstanceUIDPath"
+        - $ref: "#/components/parameters/SeriesInstanceUIDPath"
+        - $ref: "#/components/parameters/TransactionUID"
+      responses:
+        "200":
+          description: Transaction complete (terminal status)
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "202":
+          description: Transaction still running
+          headers:
+            Retry-After:
+              schema:
+                type: integer
+                example: 30
+          content:
+            application/dicom+json:
+              schema:
+                $ref: "#/components/schemas/SendResult"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: No transaction with this Transaction UID exists
+        "410":
+          $ref: "#/components/responses/Gone"
 
 components:
   parameters:
+    AcceptCapabilities:
+      name: Accept
+      in: header
+      schema:
+        type: string
+        example: "application/dicom+json"
+      description: >
+        When set to `application/dicom+json`, the response body contains the
+        Capabilities Representation (PS3.18 Annex H).
+
+    # --- SEND-RS parameters ---
+    TransactionUID:
+      name: transactionUID
+      in: path
+      required: true
+      schema:
+        type: string
+      description: >
+        Client-supplied Transaction UID (DICOM UID format recommended,
+        e.g. `1.2.840.10008.5.1.4.1.1.2.1.1234567`). Must be unique among
+        non-expired transactions; reuse returns 409 Conflict.
+
+    Destination:
+      name: destination
+      in: query
+      required: true
+      schema:
+        type: string
+        format: uri
+      description: >
+        Percent-encoded absolute STOW-RS base URL of the delivery destination
+        (e.g. `https%3A%2F%2Fpacs.example.org%2Fwado%2Fstudies`).
+        Supplied by the client; not configured on the gateway.
+
     # --- Path parameters ---
     StudyInstanceUIDPath:
       name: studyInstanceUID
@@ -349,6 +1118,39 @@ components:
       schema:
         type: string
 
+    PerformedProcedureStepStartTime:
+      name: PerformedProcedureStepStartTime
+      in: query
+      schema:
+        type: string
+
+    IncludeField:
+      name: includefield
+      in: query
+      description: >
+        Comma-separated attributes to return, as keyword or eight hex digits,
+        dotted into sequences (`300C0060.00081155`). `all` adds nothing beyond
+        the defaults.
+      schema:
+        type: string
+
+    AnyAttribute:
+      name: attributes
+      in: query
+      style: form
+      explode: true
+      description: >
+        Any other attribute as a matching key: `Keyword=value` or
+        `ggggeeee=value`, dotted into sequences (`300C0060.00081155=1.2.3`).
+        An unknown keyword is answered 400. With the local archive, instance
+        searches match any attribute of the stored files; at study and series
+        level a value on an attribute the archive cannot match is answered
+        400 (plan 37).
+      schema:
+        type: object
+        additionalProperties:
+          type: string
+
     # --- QIDO instance-level query parameters ---
     SOPClassUID:
       name: SOPClassUID
@@ -369,6 +1171,34 @@ components:
         type: string
 
   schemas:
+    Capabilities:
+      type: object
+      description: DICOMweb Capabilities Representation (PS3.18 Annex H)
+      properties:
+        studies:
+          type: object
+          properties:
+            QIDO-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+            WADO-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+            STOW-RS:
+              $ref: "#/components/schemas/ServiceCapability"
+
+    ServiceCapability:
+      type: object
+      properties:
+        description:
+          type: string
+        mimeTypes:
+          type: array
+          items:
+            type: string
+        queryParameters:
+          type: array
+          items:
+            type: string
+
     DicomDatasetArray:
       type: array
       items:
@@ -385,27 +1215,229 @@ components:
             BulkDataURI:
               type: string
 
+    ChangeEntry:
+      type: object
+      description: One entry of the archive change log (non-standard extension).
+      properties:
+        seq:
+          type: integer
+          format: int64
+          description: Monotonic sequence number, local to this archive. Never reused.
+          example: 4213
+        type:
+          type: string
+          description: >
+            `NewInstance` or `Deleted`. An open string that may gain values;
+            clients must ignore types they do not know.
+          example: NewInstance
+        patient_id:
+          type: string
+          nullable: true
+        study_instance_uid:
+          type: string
+          nullable: true
+        series_instance_uid:
+          type: string
+          nullable: true
+          description: Absent for a study-level deletion.
+        sop_instance_uid:
+          type: string
+          nullable: true
+          description: Absent for a study- or series-level deletion.
+        time:
+          type: string
+          format: date-time
+          example: "2026-09-10T10:15:00Z"
+
+    ChangeCursor:
+      type: object
+      description: Cursor fields common to every level of the change feed.
+      properties:
+        last:
+          type: integer
+          format: int64
+          description: >
+            The client's next `since`: the highest `seq` in this response, or
+            the current head where the response is complete.
+          example: 4213
+        done:
+          type: boolean
+          description: >
+            `false` when `limit` truncated the result and more entries are
+            already waiting; the client should poll again immediately.
+        truncated:
+          type: boolean
+          description: >
+            `true` when changes in the requested range were lost. The client's
+            view is stale and must be refreshed in full.
+
+    InstanceChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            changes:
+              type: array
+              items:
+                $ref: "#/components/schemas/ChangeEntry"
+
+    PatientChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            patients:
+              type: array
+              description: >
+                Distinct PatientIDs touched since the cursor. An instance
+                stored without one is reported as the empty string. Not
+                paginated; above 1000 distinct patients the list is empty and
+                `truncated` is true.
+              items:
+                type: string
+              example: ["P4711", "P0815"]
+
+    SeriesChanges:
+      allOf:
+        - $ref: "#/components/schemas/ChangeCursor"
+        - type: object
+          properties:
+            series:
+              type: array
+              description: >
+                Distinct (patient, study, series) triples touched since the
+                cursor. A coordinate the entry did not name — a study-scoped
+                deletion has no series UID — is reported as the empty string
+                rather than dropped. Not paginated; above 1000 distinct series
+                the list is empty and `truncated` is true.
+              items:
+                type: object
+                properties:
+                  patient_id:
+                    type: string
+                    example: "P4711"
+                  study_instance_uid:
+                    type: string
+                    example: "1.2.826.0.1.3680043.8.498.1"
+                  series_instance_uid:
+                    type: string
+                    example: "1.2.826.0.1.3680043.8.498.2"
+
+    DeleteResult:
+      type: object
+      description: Outcome of a delete request (non-standard extension).
+      properties:
+        deleted:
+          type: integer
+          description: Number of instances removed
+          example: 1
+
     MultipartDicom:
       type: string
       format: binary
       description: >
-        `multipart/related; type="application/dicom"; boundary="DICOMwebBrokerBoundary"`.
+        `multipart/related; type="application/dicom"; boundary="DICOMwebGatewayBoundary"`.
         Each part contains one DICOM file preceded by
         `Content-Type: application/dicom` and `Content-Length` headers.
 
     StowResponse:
       type: object
-      description: STOW-RS response dataset (PS3.18 §6.6.1.3)
+      description: STOW-RS response dataset (PS3.18 §10.5.3)
       properties:
         "00081190":
-          description: Retrieve URL
+          description: Retrieve URL of the study, when every stored instance is in one
           type: object
         "00081198":
-          description: Failed SOP Sequence
+          description: >
+            Failed SOP Sequence: SOP Class UID (0008,1150), SOP Instance UID
+            (0008,1155) and Failure Reason (0008,1197) of each instance not
+            stored — C000 (data cannot be processed), 0110 (backend failure),
+            A700 (backend out of resources)
           type: object
         "00081199":
-          description: Referenced SOP Sequence
+          description: >
+            Referenced SOP Sequence: SOP Class UID, SOP Instance UID and
+            Retrieve URL (0008,1190) of each stored instance
           type: object
+
+    SendResult:
+      type: object
+      description: >
+        Send Request Response Module (Supplement 248, Annex @, Table @.1-1).
+        DICOM JSON object using Group 0000 command tags and tag (0008,0058).
+        All numeric values are wrapped in `{"vr": "US", "Value": [...]}` objects.
+      properties:
+        "00000900":
+          type: object
+          description: >
+            Status (VR=US). 0xFF00=Pending, 0x0000=Success,
+            0xB000=Warning (partial), 0xA702=Failure.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+              example: [65280]
+        "00001020":
+          type: object
+          description: Number of remaining sub-operations (VR=US). Present when Pending or remaining > 0.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001021":
+          type: object
+          description: Number of completed sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001022":
+          type: object
+          description: Number of failed sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00001023":
+          type: object
+          description: Number of warning sub-operations (VR=US). Always present.
+          properties:
+            vr:
+              type: string
+              example: "US"
+            Value:
+              type: array
+              items:
+                type: integer
+        "00080058":
+          type: object
+          description: >
+            Failed SOP Instance UID List (VR=UI). Present in terminal responses
+            when one or more instances failed delivery.
+          properties:
+            vr:
+              type: string
+              example: "UI"
+            Value:
+              type: array
+              items:
+                type: string
 
     HealthOk:
       type: object
@@ -425,7 +1457,120 @@ components:
           type: string
       required: [status, detail]
 
+    TokenUpdate:
+      type: object
+      properties:
+        token:
+          type: string
+          description: Opaque Bearer token; not verified by the gateway.
+          minLength: 1
+          maxLength: 65535
+      required: [token]
+
+    TokenStatus:
+      type: object
+      properties:
+        backend:
+          type: string
+          enum: [dicomweb, dimse]
+        source:
+          type: string
+          enum: [runtime, config, none]
+          description: >
+            `runtime` = set through this API, `config` = `auth_token` from
+            `config.toml`, `none` = no fallback token.
+        fingerprint:
+          type: string
+          description: First 12 hex characters of the token's SHA-256. Absent when `source` is `none`.
+          example: "3f9a1c0e7b22"
+        set_unix:
+          type: integer
+          format: int64
+          description: When the runtime token was set (Unix seconds). Only with `source` = `runtime`.
+          example: 1792483200
+        expires_unix:
+          type: integer
+          format: int64
+          description: >
+            The token's `exp` claim when it reads as a JWT. Not verified; for
+            the rotator's information only.
+          example: 1792486800
+      required: [backend, source]
+
+    AdminError:
+      type: object
+      properties:
+        error:
+          type: string
+      required: [error]
+
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >
+        JWT issued in the gateway's browser admin UI. Enforced only when the
+        backend is the local archive and the `[auth]` section is present in the
+        gateway configuration; otherwise all requests are accepted without a
+        token.
+        In gateway mode (DICOMWeb or DIMSE SCU backend) the gateway performs no
+        validation of its own: any Bearer token presented is relayed unchanged
+        to the backend target — as an `Authorization: Bearer` header for a
+        DICOMWeb backend, or as a PS3.7 User Identity Negotiation sub-item
+        (IdentityType = 5, JWT) for a DIMSE backend — and that backend decides
+        whether to trust it. Relaying is unconditional; the `[auth]` section is
+        not required and has no effect in that mode.
+        A client that presents no token is relayed with the backend's fallback
+        `auth_token`, if configured; that fallback can be replaced at runtime
+        through `PUT /api/backend/auth-token` on the admin listener.
+
   responses:
+    Metadata:
+      description: >
+        A JSON array, one DICOM JSON dataset per instance. Pixel data and
+        binary values longer than 1 KiB are `BulkDataURI`s; DS and IS are
+        numbers; Specific Character Set is ISO_IR 192. Streamed: a failure
+        after the first instance truncates the array without its `]`.
+      content:
+        application/dicom+json:
+          schema:
+            $ref: "#/components/schemas/DicomDatasetArray"
+    BulkData:
+      description: >
+        `multipart/related`, one part per value or frame, each labelled with
+        its media type and `transfer-syntax`. Native data is
+        `application/octet-stream`; compressed frames are sent as stored, in
+        their own media type or as octet-stream when asked for with
+        `transfer-syntax=*`. `Accept: application/octet-stream` alone
+        receives a single value bare.
+      content:
+        multipart/related: {}
+        application/octet-stream: {}
+    BulkNotAcceptable:
+      description: >
+        The data is compressed and the Accept header asks for Explicit VR
+        Little Endian octet-stream, which the gateway does not transcode to;
+        the body names the stored transfer syntax.
+    Unauthorized:
+      description: Missing or invalid Bearer token (only returned in archive mode with [auth] configured)
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              error:
+                type: string
+
+    CapabilitiesResponse:
+      description: >
+        Allowed methods in the `Allow` header; body present only when
+        `Accept: application/dicom+json` was requested.
+      content:
+        application/dicom+json:
+          schema:
+            $ref: "#/components/schemas/Capabilities"
+
     BadRequest:
       description: Malformed request or invalid DICOM data
       content:
@@ -437,7 +1582,7 @@ components:
                 type: string
 
     InternalServerError:
-      description: Internal broker or configuration error
+      description: Internal gateway or configuration error
       content:
         application/json:
           schema:
@@ -445,6 +1590,30 @@ components:
             properties:
               error:
                 type: string
+
+    Gone:
+      description: >
+        Transaction existed but has exceeded the configured TTL
+        (`send_request_ttl_secs`); the result is no longer available.
+
+    TokenStatus:
+      description: What the backend now falls back to. The token itself is never included.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/TokenStatus"
+
+    TokenApiDisabled:
+      description: "`[admin] allow_token_api` is off; the route is not served."
+
+    NoRelayingBackend:
+      description: >
+        The backend is the local archive, which presents no token: this
+        instance is not a DICOMweb or DIMSE relay.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/AdminError"
 
     ServiceUnavailable:
       description: DICOM backend unreachable or no suitable presentation context

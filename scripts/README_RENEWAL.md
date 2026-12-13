@@ -1,8 +1,8 @@
-# Certificate Renewal for dicom-broker
+# Certificate Renewal for dicom-gateway (formerly dicom-broker)
 
 ## How It Works
 
-dicom-broker already watches `config.toml` for changes and restarts automatically. Certificate renewal exploits this: an external script (or future built-in module) replaces the cert file, the broker detects the change, and restarts with the new certificate. No downtime coordination needed.
+dicom-gateway watches only its config file (it restarts when that file changes, polling every 2 s), not the certificate files, so a renewed certificate is not in use until the service restarts. So an external script (or a future built-in module) replaces the cert file and then restarts the service through the gateway's own command, `dicom-gateway --config <file> service restart --scope <user|system>`. A renewal that cannot restart leaves the old certificate in use, and the scripts exit 2 and say so.
 
 The renewal uses EST (RFC 7030) `/simplereenroll` — the same protocol the EST adapter serves.
 
@@ -14,7 +14,7 @@ Three scripts are provided. All follow the same flow:
 2. Generate a CSR using the existing private key and subject
 3. POST to EST `/simplereenroll` with HTTP Basic auth
 4. Verify the new certificate (chain validation + key match)
-5. Replace the cert file — broker auto-restarts
+5. Replace the cert file, then restart the service (`GATEWAY_CONFIG` / `-GatewayConfig` names its config file)
 
 ### Linux (bash)
 
@@ -23,7 +23,7 @@ Three scripts are provided. All follow the same flow:
 export EST_SERVER=https://est-server:8443
 export EST_USERNAME=device1
 export EST_PASSWORD=secret
-export CERT_DIR=/etc/dicom-broker/certs
+export CERT_DIR=/etc/dicom-gateway/certs
 
 # Run
 ./renew-cert.sh
@@ -32,7 +32,7 @@ export CERT_DIR=/etc/dicom-broker/certs
 ./renew-cert.sh --force
 
 # Cron (daily at 3am)
-0 3 * * * /opt/dicom-broker/scripts/renew-cert.sh >> /var/log/dicom-broker-renew.log 2>&1
+0 3 * * * GATEWAY_CONFIG=/etc/dicom-gateway/gateway.toml /opt/dicom-gateway/scripts/renew-cert.sh >> /var/log/dicom-gateway-renew.log 2>&1
 ```
 
 Requires: `openssl`, `curl`, `base64`
@@ -41,18 +41,18 @@ Requires: `openssl`, `curl`, `base64`
 
 ```powershell
 # Works on Windows PowerShell 5.1 (pre-installed on Windows 10/Server 2016+)
-.\Renew-BrokerCertificate-5.1.ps1 `
+.\Renew-GatewayCertificate-5.1.ps1 `
     -EstServer https://est-server:8443 `
     -EstUsername device1 `
     -EstPassword secret `
-    -CertDir C:\ProgramData\dicom-broker\certs
+    -CertDir C:\DicomGateway\certs
 
 # Skip TLS verification during bootstrap
-.\Renew-BrokerCertificate-5.1.ps1 -SkipCertificateCheck -Force
+.\Renew-GatewayCertificate-5.1.ps1 -SkipCertificateCheck -Force
 
 # Task Scheduler (daily at 3am)
-schtasks /create /tn "DicomBrokerCertRenew" `
-    /tr "powershell -ExecutionPolicy Bypass -File C:\dicom-broker\scripts\Renew-BrokerCertificate-5.1.ps1" `
+schtasks /create /tn "DicomGatewayCertRenew" `
+    /tr "powershell -ExecutionPolicy Bypass -File C:\DicomGateway\scripts\Renew-GatewayCertificate-5.1.ps1" `
     /sc daily /st 03:00 /ru SYSTEM
 ```
 
@@ -62,7 +62,7 @@ Requires: `openssl` in PATH
 
 ```powershell
 # Uses HttpClient — requires PowerShell 7 / .NET Core
-.\Renew-BrokerCertificate.ps1 -EstServer https://est-server:8443
+.\Renew-GatewayCertificate.ps1 -EstServer https://est-server:8443
 ```
 
 ## Certificate Paths
@@ -94,7 +94,7 @@ src/
 
 ### Key Design Decisions
 
-**Use `reqwest` (already a dependency) for the EST HTTP calls.** The broker already uses reqwest for DICOMWeb client operations with custom CA trust and mTLS. The same `reqwest::Client` builder pattern applies to EST:
+**Use `reqwest` (already a dependency) for the EST HTTP calls.** The gateway already uses reqwest for DICOMWeb client operations with custom CA trust and mTLS. The same `reqwest::Client` builder pattern applies to EST:
 
 ```rust
 let client = reqwest::Client::builder()
@@ -136,8 +136,8 @@ pub fn spawn_renewal_watcher(config: RenewalConfig) {
                 Ok(renewed) => {
                     if renewed {
                         tracing::info!("Certificate renewed via EST");
-                        // No need to signal the broker —
-                        // config file watcher detects the cert change
+                        // The gateway watches its config file, never the certs: reload
+                        // the TLS acceptor here or restart the service, or the old cert stays in use
                     }
                 }
                 Err(e) => {
@@ -181,7 +181,7 @@ check_interval_hours = 24
 renew_before_expiry_days = 30
 ```
 
-When present, `spawn_renewal_watcher()` starts alongside the DIMSE/DICOMWeb listeners. When absent, the broker behaves exactly as it does today.
+When present, `spawn_renewal_watcher()` starts alongside the DIMSE/DICOMWeb listeners. When absent, the gateway behaves exactly as it does today.
 
 ### Dependencies to Add
 
@@ -195,6 +195,6 @@ x509-parser = "0.16"        # cert expiry parsing
 ### What This Enables
 
 - **Single binary deployment**: no `openssl` CLI, no scripts, no cron/Task Scheduler
-- **Zero-touch renewal**: broker manages its own certificate lifecycle
+- **Zero-touch renewal**: the gateway manages its own certificate lifecycle
 - **Same config file**: renewal settings live next to TLS settings in `config.toml`
-- **Graceful restart**: cert file write triggers the existing config watcher restart
+- **Graceful restart**: needs building. The config watcher never looks at the certificate files, so the module must reload TLS or restart the service itself (touching the config file is an existing restart path, but an explicit restart is clearer)

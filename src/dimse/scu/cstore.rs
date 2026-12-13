@@ -1,5 +1,5 @@
 /*
- * DICOM Broker: A DICOM broker translating DIMSE <-> DICOMWeb
+ * DICOM Gateway: A DICOM gateway translating DIMSE <-> DICOMWeb
  * Copyright (C) 2026 IHE-RO Tooling Group
  *
  * This program is free software: you can redistribute it and/or modify
@@ -27,12 +27,13 @@ use dicom_ul::{
 use tracing::debug;
 
 use super::encode::{build_c_store_rq, parse_command_response};
-use crate::error::{BrokerError, Result};
+use crate::error::{GatewayError, Result};
 
 // ─── PC lookup ───────────────────────────────────────────────────────────────
 
 /// Find the presentation-context ID accepted for `abstract_syntax`, or `None`
 /// if the PACS rejected it.
+#[cfg(test)]
 pub fn find_pc_for_abstract_syntax<S: Read + Write + CloseSocket>(
     assoc: &ClientAssociation<S>,
     abstract_syntax: &str,
@@ -56,10 +57,15 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
     pc_id: u8,
     sop_class: &str,
     sop_instance: &str,
-    dataset_bytes: Vec<u8>,
+    dataset_bytes: bytes::Bytes,
     message_id: u16,
     move_originator: Option<(&str, u16)>,
 ) -> Result<()> {
+    // The dataset going out and its C-STORE-RSP are one phase: what the peer
+    // costs to send to. The command PDU before it is a few dozen bytes.
+    let _sending = crate::perf::dimse::sending_span();
+    crate::perf::dimse::sent(dataset_bytes.len());
+
     let cmd = build_c_store_rq(sop_class, sop_instance, message_id, move_originator);
     debug!(
         pc_id,
@@ -85,11 +91,12 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                         presentation_context_id: pc_id,
                         value_type: PDataValueType::Data,
                         is_last: true,
-                        data: dataset_bytes,
+                        // dicom-ul wants Vec; bounded by max_pdu on this branch.
+                        data: dataset_bytes.to_vec(),
                     },
                 ],
             })
-            .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+            .map_err(GatewayError::dimse)?;
     } else {
         assoc
             .send(&Pdu::PData {
@@ -100,7 +107,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
                     data: cmd,
                 }],
             })
-            .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+            .map_err(GatewayError::dimse)?;
 
         let mut pdata = assoc.send_pdata(pc_id);
         pdata.write_all(&dataset_bytes)?;
@@ -109,7 +116,7 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
 
     let rsp_pdu = assoc
         .receive()
-        .map_err(|e| BrokerError::Dimse(e.to_string()))?;
+        .map_err(GatewayError::dimse)?;
 
     let cmd_bytes = match rsp_pdu {
         Pdu::PData { data } => data
@@ -118,14 +125,14 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
             .map(|v| v.data)
             .unwrap_or_default(),
         other => {
-            return Err(BrokerError::Dimse(format!(
+            return Err(GatewayError::Dimse(format!(
                 "Expected PData for C-STORE-RSP, got {other:?}"
             )));
         }
     };
 
     let (status, _) = parse_command_response(&cmd_bytes)
-        .map_err(|e| BrokerError::DicomParse(e.to_string()))?;
+        .map_err(|e| GatewayError::DicomParse(e.to_string()))?;
     debug!(status = format!("0x{status:04X}"), sop_instance, "C-STORE-RSP");
 
     match status {
@@ -134,6 +141,6 @@ pub fn execute_cstore<S: Read + Write + CloseSocket>(
             debug!(status = format!("0x{status:04X}"), "C-STORE warning");
             Ok(())
         }
-        _ => Err(BrokerError::DimseStatus(status)),
+        _ => Err(GatewayError::DimseStatus(status)),
     }
 }

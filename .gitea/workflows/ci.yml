@@ -11,15 +11,33 @@ jobs:
   test:
     name: Build and Test
     runs-on: macos-latest
+    # A stuck test must fail the job, not hold the runner (a move_listener hang ran 68 minutes).
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Runner environment (for comparing hosts when tests behave differently)
+        run: |
+          echo "user: $(id -un)  host: $(hostname -s)"
+          echo "open files: soft $(ulimit -Sn) hard $(ulimit -Hn)"
+          rustc --version; cargo --version
+          sysctl net.inet.ip.portrange.first net.inet.ip.portrange.last kern.ipc.somaxconn 2>/dev/null || true
+          env | grep -i -E '^(https?|no|all)_proxy=' || echo "no proxy variables"
 
       - name: Build
         run: cargo build --release
 
       - name: Test
-        run: cargo test
+        timeout-minutes: 15
+        # nextest prints each failure as it happens and kills any test past 120 s (.config/nextest.toml),
+        # so a hang names itself instead of holding the job. Doc tests still run under cargo test.
+        run: |
+          command -v cargo-nextest >/dev/null 2>&1 || cargo install cargo-nextest --locked
+          RUST_BACKTRACE=1 cargo nextest run --no-fail-fast
+          cargo test --doc
 
       - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+        # Our runner has Rust 1.100 (Homebrew; no rustup, so rust-toolchain.toml's 1.96 is not used).
+        # Two lints newer than 1.96 flag upstream code (9 sites); they belong upstream, not in our fork.
+        run: cargo clippy --all-targets -- -D warnings -A clippy::chunks_exact_to_as_chunks -A clippy::collapsible_if

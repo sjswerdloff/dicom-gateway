@@ -1,0 +1,507 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{name}} — DICOM Gateway</title>
+<meta name="application-name" content="{{name}}">
+<link rel="stylesheet" href="assets/style.css">
+<link rel="icon" href="data:,">
+<meta name="csrf-token" content="{{csrf}}">
+<meta name="admin-user" content="{{user}}">
+<meta name="archive-browser" content="{{archive_browser}}">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="identity">
+    <h1 id="instance">{{heading}}</h1>
+    <span class="meta" id="identity-meta" data-config-file="{{config_file}}">connecting…</span>
+  </div>
+  <div class="status">
+    <span class="dot" id="conn-dot"></span>
+    <span id="conn-text">connecting</span>
+    <a href="patients" class="link">Patients</a>
+    <a href="audit" class="link">Audit</a>
+    <a href="clients" class="link">Clients</a>
+    <a href="config" class="link">Configuration →</a>
+    <button type="button" id="logout" hidden></button>
+  </div>
+</header>
+
+<noscript>
+  <p class="notice">This page streams live state and needs JavaScript. Without it,
+  <code>/api/snapshot</code> returns the same data as JSON.</p>
+</noscript>
+
+<main>
+
+  <nav class="tabs" role="tablist" id="tabs">
+    <button type="button" class="tab current" role="tab" data-tab="Overview" aria-selected="true">Overview</button>
+    <button type="button" class="tab" role="tab" data-tab="Transfers" aria-selected="false">Transfers</button>
+    <button type="button" class="tab" role="tab" data-tab="Associations" aria-selected="false">Associations</button>
+    <button type="button" class="tab" role="tab" data-tab="Performance" aria-selected="false">Performance</button>
+    <button type="button" class="tab" role="tab" data-tab="SOP Classes" aria-selected="false"
+            data-reason="Only with a DIMSE frontend, or a DIMSE backend retrieving by C-GET">SOP Classes</button>
+    <button type="button" class="tab" role="tab" data-tab="Log" aria-selected="false">Log</button>
+    <button type="button" class="tab" role="tab" data-tab="TLS" aria-selected="false"
+            data-reason="Only when the frontend has a certificate configured">TLS</button>
+    <button type="button" class="tab" role="tab" data-tab="Subscriptions" aria-selected="false"
+            data-reason="Only with the archive backend">Subscriptions</button>
+  </nav>
+
+  <!-- ── Overview ─────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Overview">
+    <h2>Overview</h2>
+    <div class="topology" id="topology">
+      <svg class="topology-links" id="topology-links" aria-hidden="true"></svg>
+      <div class="topology-col left" id="frontend-cards"></div>
+      <div class="topology-col right" id="backend-cards"></div>
+    </div>
+  </section>
+
+  <!-- ── Transfers ────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Transfers" hidden>
+    <h2>
+      Transfers <span class="count" id="transfer-count">0</span>
+      <span class="controls">
+        <label for="transfer-filter">show</label>
+        <select id="transfer-filter">
+          <option value="all" selected>both directions</option>
+          <option value="in">incoming</option>
+          <option value="out">outgoing</option>
+        </select>
+      </span>
+    </h2>
+    <div class="table-scroll">
+    <table class="grid transfers resizable" id="transfer-table">
+      <!-- Widths live on the columns, not the cells: the table is laid out
+           from these alone, so a narrow column cannot be squeezed to an
+           ellipsis by a long UID, and a drag handle has one thing to change.
+           The defaults are in style.css — the page's CSP refuses inline style
+           attributes. The SOP instance column takes what is left. -->
+      <colgroup>
+        <col data-col="time">
+        <col data-col="dir">
+        <col data-col="uid" data-flex>
+        <col data-col="peer">
+      </colgroup>
+      <thead><tr><th>Time</th><th>Dir</th><th>SOP instance</th><th>Peer</th></tr></thead>
+      <tbody><tr class="empty"><td colspan="4">no transfers yet</td></tr></tbody>
+    </table>
+    </div>
+  </section>
+
+  <!-- ── Associations ─────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Associations" hidden>
+    <h2>
+      Associations <span class="count" id="assoc-count">0</span>
+      <span class="controls">
+        <label for="assoc-direction">direction</label>
+        <select id="assoc-direction">
+          <option value="all" selected>both</option>
+          <option value="in">↓ in</option>
+          <option value="out">↑ out</option>
+        </select>
+        <label for="assoc-window">closed</label>
+        <select id="assoc-window">
+          <option value="recent" selected>last 5 minutes</option>
+          <option value="held">all held</option>
+        </select>
+      </span>
+    </h2>
+    <p class="note">DIMSE associations: ↓ opened by a peer, ↑ opened by the gateway to its PACS or to a
+      move or SEND-RS destination. Select one for its negotiation and timing.</p>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="assoc-table">
+      <thead>
+        <tr>
+          <th>Started</th><th>Dir</th><th>Peer AE</th><th>Address</th><th>Operation</th>
+          <th class="num">Duration</th>
+          <th class="num" title="Until A-ASSOCIATE-AC: from TCP accept (in), from the first connect attempt (out)">Setup</th>
+          <th class="num" title="Operations carried (in), C-STOREs or backend operations (out)">Ops</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>State</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="11">no associations in the last 5 minutes</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="assoc-note"></p>
+
+    <div id="http-requests" hidden>
+      <h2>HTTP requests <span class="count" id="http-count">0</span></h2>
+      <p class="note">Inbound DICOMweb and FHIR requests. HTTP negotiates per request, in its headers:
+        select one to see what the client asked for and what it got. Finished ones stay listed for
+        5 minutes; the newest 200 are shown.</p>
+      <table class="grid" id="http-table">
+        <colgroup>
+          <col data-col="kind">
+          <col data-col="path">
+          <col data-col="peer">
+          <col data-col="status">
+          <col data-col="duration">
+          <col data-col="bytes">
+          <col data-col="state">
+        </colgroup>
+        <thead>
+          <tr><th>Operation</th><th>Request</th><th>Address</th><th class="num">Status</th>
+            <th class="num">Duration</th><th class="num">Bytes</th><th>State</th></tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">no requests in the last 5 minutes</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- ── Performance ──────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Performance" hidden>
+    <h2>
+      Performance
+      <span class="controls">
+        <label for="perf-window">summaries</label>
+        <select id="perf-window">
+          <option value="recent" selected>last 5 minutes</option>
+          <option value="total">since start</option>
+        </select>
+        <label for="perf-protocol">protocol</label>
+        <select id="perf-protocol">
+          <option value="all" selected>all</option>
+          <option value="dimse">DIMSE</option>
+          <option value="dicomweb">DICOMweb</option>
+          <option value="fhir">FHIR</option>
+        </select>
+        <details class="op-filter" id="perf-op-filter">
+          <summary id="perf-op-filter-label">operations: all</summary>
+          <div class="op-filter-menu" id="perf-op-filter-menu"></div>
+        </details>
+        <button type="button" id="perf-reset">reset</button>
+      </span>
+    </h2>
+    <p class="perf-note" id="perf-since">loading…</p>
+
+    <h3 class="perf-heading">
+      Clients <span class="count" id="perf-client-count">0</span>
+      <span class="controls">
+        <button type="button" id="perf-clients-clear" hidden>clear selection</button>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-clients" id="perf-clients">
+      <thead>
+        <tr>
+          <th class="col-pick" title="Narrow the operation summary, the chart and the tables to the selected clients"></th>
+          <th>Client</th>
+          <th title="A DIMSE requester by its calling AE title, an HTTP requester by its IP address, or a SEND-RS destination">Type</th>
+          <th>Protocols</th>
+          <th title="For an AE title: the addresses its associations came from">Seen at</th>
+          <th class="num" title="Operations in the summaries' window, all kinds; hover a count for how many the chart holds">Ops</th>
+          <th class="num" title="Failed or aborted">Failed</th>
+          <th class="num" title="Over all its operation kinds">p50</th>
+          <th class="num" title="Over all its operation kinds">p95</th>
+          <th class="num">Last seen</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="10">no clients seen yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="perf-client-note"></p>
+
+    <h3 class="perf-heading">
+      Latency over time
+      <span class="controls">
+        <label for="perf-chart-mode">show</label>
+        <select id="perf-chart-mode">
+          <option value="combined" selected>one chart</option>
+          <option value="clients">one chart per client</option>
+        </select>
+      </span>
+    </h3>
+    <div class="perf-legend" id="perf-legend"></div>
+    <div class="perf-chart" id="perf-chart">
+      <svg id="perf-svg" role="img" aria-label="Total latency of recent operations over time, logarithmic scale"></svg>
+      <div class="perf-tooltip" hidden></div>
+    </div>
+    <div class="perf-chart" id="perf-multiples" hidden>
+      <div class="perf-multiples" id="perf-multiples-grid"></div>
+      <div class="perf-tooltip" hidden></div>
+    </div>
+
+    <h3 class="perf-heading">
+      Operations
+      <span class="controls">
+        <label title="Show p99, MB/s and where the time went: receive, backend, gateway, delivery, first result">
+          <input type="checkbox" id="perf-summary-phases"> phases
+        </label>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-summary">
+      <thead>
+        <tr>
+          <th>Operation</th>
+          <th title="Backend that served it">Via</th>
+          <th class="num" title="Completed successfully">OK</th>
+          <th class="num" title="Completed with warnings or partial failures">Warn</th>
+          <th class="num">Failed</th>
+          <th class="num" title="The requester went away before the response was complete">Aborted</th>
+          <th class="num" title="Half of the completed operations finished within this">p50</th>
+          <th class="num">p95</th>
+          <th class="num col-phase">p99</th>
+          <th class="num">Max</th>
+          <th class="num col-phase" title="Mean time receiving the request payload">Receive</th>
+          <th class="num col-phase" title="Mean time waiting on the backend">Backend</th>
+          <th class="num col-phase" title="Mean time in pipeline script hooks, over the operations a pipeline ran for">Script</th>
+          <th class="num col-phase" title="Mean time in the gateway itself: decoding, transcoding, encoding, scheduling">Gateway</th>
+          <th class="num col-phase" title="Mean time writing the response to the requester or destination">Delivery</th>
+          <th class="num col-phase" title="Mean time to the first result">First</th>
+          <th class="num" title="Instances per second of operation time">Inst/s</th>
+          <th class="num col-phase" title="Megabytes per second of operation time">MB/s</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="18">no operations measured yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note">Latency and throughput cover completed operations only.
+      Each operation runs from its request arriving to the last response byte
+      leaving; percentiles are accurate to about 9&nbsp;%.</p>
+
+    <h3 class="perf-heading">
+      <span id="perf-ops-title">Unusually slow and failed operations</span>
+      <span class="count" id="perf-op-count">0</span>
+      <span class="controls">
+        <button type="button" id="perf-ops-all">show all</button>
+      </span>
+    </h3>
+    <div class="table-scroll">
+    <table class="grid perf-table perf-ops" id="perf-ops">
+      <thead>
+        <tr>
+          <th>Time</th><th>Operation</th><th>Peer</th>
+          <th class="num">Total</th>
+          <th class="num" title="Total time over the median of comparable completed operations: same kind, same backend, a payload of about the same size">vs typical</th>
+          <th class="num">Receive</th><th class="num">Backend</th>
+          <th class="num">Gateway</th><th class="num">Delivery</th><th class="num">First</th>
+          <th class="num">Inst</th><th class="num">Size</th><th>Outcome</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="13">no operations measured yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note" id="perf-ops-note"></p>
+
+    <details class="perf-section" data-section="assoc-summary">
+    <summary><h3 class="perf-heading">DIMSE associations
+      <span class="perf-section-hint" id="perf-assoc-hint"></span></h3></summary>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-assoc-summary">
+      <thead>
+        <tr>
+          <th title="↓ in: opened by a peer. ↑ out: C-STORE associations the gateway opened to a move destination">Dir</th>
+          <th class="num">Released</th>
+          <th class="num">Idle timeout</th>
+          <th class="num" title="Aborted by either side">Aborted</th>
+          <th class="num" title="Refused callers, connections turned away at the association limit, and failed negotiations">Failed</th>
+          <th class="num">p50</th>
+          <th class="num">p95</th>
+          <th class="num">Max</th>
+          <th class="num" title="Mean time until A-ASSOCIATE-AC: from TCP accept (in), from the first connect attempt (out)">Setup</th>
+          <th class="num" title="Operations per association (in), C-STOREs per association (out)">Ops / assoc</th>
+          <th class="num">Instances</th>
+          <th class="num">Size</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="12">no associations measured yet</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note"><span id="perf-assoc-note" hidden>These cover every client, whichever are
+      selected. </span>Each association is listed in the
+      <button type="button" class="link" id="perf-assoc-link">Associations tab</button>.</p>
+    </details>
+
+    <details class="perf-section" data-section="requests" id="perf-requests" hidden>
+    <summary><h3 class="perf-heading">Backend requests
+      <span class="perf-section-hint" id="perf-request-hint"></span></h3></summary>
+    <div class="table-scroll">
+    <table class="grid perf-table" id="perf-request-summary">
+      <thead>
+        <tr>
+          <th>Request</th>
+          <th class="num">Requests</th>
+          <th class="num" title="No response, an error status, or a broken body">Failed</th>
+          <th class="num" title="The body was not read to the end: the operation stopped reading">Aborted</th>
+          <th class="num" title="Answered only after the backend asked, with 503 or 429, for the request to be sent again">Retried</th>
+          <th class="num" title="Half of the answered requests had their response headers — for the DIMSE backend, the peer's first response — within this, from the first attempt">Headers p50</th>
+          <th class="num">Headers p95</th>
+          <th class="num" title="Half of the answered requests were read to the end within this, from the first attempt">p50</th>
+          <th class="num">p95</th>
+          <th class="num">Max</th>
+          <th class="num" title="Megabytes received per second spent waiting for body bytes — for the DIMSE backend, for further PDUs of a transfer — per request">MB/s down</th>
+          <th class="num" title="STOW-RS bodies, or C-STORE datasets, sent">Sent</th>
+        </tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="12">no requests in this window</td></tr></tbody>
+    </table>
+    </div>
+    <p class="perf-note">Every request the backend made for an operation: one HTTP
+      request for the DICOMweb backend, retries included in the one request they
+      repeat, or one DIMSE operation on one association. Durations leave out a
+      parallel download's wait for a connection, and a DIMSE operation's wait for
+      an association slot and its handshake.</p>
+    </details>
+  </section>
+
+  <!-- ── SOP Classes ──────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="SOP Classes" hidden>
+    <h2>
+      SOP Classes
+      <span class="controls"><button type="button" id="sop-reload">reload</button></span>
+    </h2>
+    <p class="perf-note" id="sop-note">loading…</p>
+
+    <div id="sop-backend">
+      <h3 class="perf-heading">Learned classes <span class="count" id="sop-learned-count">0</span></h3>
+      <p class="perf-note">Storage classes a C-GET to the PACS had to recover because the list it
+        proposes lacked them. They are proposed up front from then on, and kept across restarts.
+        To keep one for good, copy its UID into <code>[dimse_client] extra_sop_classes</code> on the
+        configuration page, then forget it here.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-learned">
+        <thead>
+          <tr>
+            <th>SOP class UID</th><th>Name</th><th>First learned</th><th>Last needed</th>
+            <th class="num" title="Recoveries that fetched instances of this class">Recoveries</th>
+            <th class="num" title="Instances those recoveries fetched">Instances</th><th></th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="7">none learned</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Recent recoveries <span class="count" id="sop-recovery-count">0</span></h3>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-recoveries">
+        <thead>
+          <tr>
+            <th>Time</th><th>Scope UID</th>
+            <th class="num" title="Instances the PACS holds for the scope that did not arrive">Missing</th>
+            <th>Unproposed classes</th><th class="num">Recovered</th><th class="num">Still failed</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">no recoveries since start</td></tr></tbody>
+      </table>
+      </div>
+    </div>
+
+    <div id="sop-frontend">
+      <h3 class="perf-heading">Refused at negotiation <span class="count" id="sop-refused-count">0</span></h3>
+      <p class="perf-note">Abstract syntaxes peers proposed that the DIMSE frontend does not accept.
+        To accept a storage class, copy its UID into <code>[frontend.scp] extra_sop_classes</code>.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-refused">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>Address</th><th>SOP class UID</th><th>Name</th>
+            <th class="num">Times</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="6">none refused since start</td></tr></tbody>
+      </table>
+      </div>
+
+      <h3 class="perf-heading">Not offered by the requester <span class="count" id="sop-not-offered-count">0</span></h3>
+      <p class="perf-note">Instances a C-GET requester could not be sent because it proposed no
+        presentation context for their class. No gateway setting fixes this: the requester has to
+        propose the class.</p>
+      <div class="table-scroll">
+      <table class="grid perf-table sop-table" id="sop-not-offered">
+        <thead>
+          <tr>
+            <th>Peer AE</th><th>SOP class UID</th><th>Name</th>
+            <th class="num" title="Instances that could not be sent">Instances</th><th>Last seen</th>
+          </tr>
+        </thead>
+        <tbody><tr class="empty"><td colspan="5">none since start</td></tr></tbody>
+      </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- ── Log ──────────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Log" hidden>
+    <h2>
+      Log
+      <span class="controls">
+        <label for="log-level">level</label>
+        <select id="log-level">
+          <option value="trace">trace</option>
+          <option value="debug">debug</option>
+          <option value="info" selected>info</option>
+          <option value="warn">warn</option>
+          <option value="error">error</option>
+        </select>
+        <label class="check"><input type="checkbox" id="log-follow" checked> follow</label>
+      </span>
+    </h2>
+    <div class="log" id="log"></div>
+
+    <h3 class="perf-heading">
+      Log files <span class="count" id="logfile-count">0</span>
+      <span class="controls">
+        <select id="logfile-select" aria-label="log file"></select>
+        <label for="logfile-level">level</label>
+        <select id="logfile-level">
+          <option value="trace" selected>trace</option>
+          <option value="debug">debug</option>
+          <option value="info">info</option>
+          <option value="warn">warn</option>
+          <option value="error">error</option>
+        </select>
+        <input type="search" id="logfile-q" placeholder="filter text" aria-label="filter text">
+        <a class="link" id="logfile-download" download hidden>Download</a>
+      </span>
+    </h3>
+    <p class="perf-note" id="logfile-note"></p>
+    <div class="logfile-nav" id="logfile-nav" hidden>
+      <button type="button" id="logfile-first" title="Beginning of the file">⇤ Start</button>
+      <button type="button" id="logfile-older">↑ Older</button>
+      <span class="logfile-status" id="logfile-status"></span>
+      <button type="button" id="logfile-newer">↓ Newer</button>
+      <button type="button" id="logfile-last" title="End of the file">End ⇥</button>
+    </div>
+    <div class="log log-file" id="logfile" hidden></div>
+  </section>
+
+  <!-- ── TLS ──────────────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="TLS" hidden>
+    <h2>Frontend TLS certificate</h2>
+    <dl class="fields" id="tls-fields"></dl>
+  </section>
+
+  <!-- ── Subscriptions ────────────────────────────────────────────────── -->
+  <section class="panel" role="tabpanel" data-panel="Subscriptions" hidden>
+    <h2>FHIR subscriptions <span class="count" id="subs-count">0</span>
+      <span class="controls"><button type="button" id="subs-reload">reload</button></span>
+    </h2>
+    <table class="grid" id="subs-table">
+      <thead>
+        <tr><th>Status</th><th>Criteria</th><th>Endpoint</th><th>Reason</th><th></th></tr>
+      </thead>
+      <tbody><tr class="empty"><td colspan="5">none</td></tr></tbody>
+    </table>
+  </section>
+
+</main>
+
+<div class="modal" id="detail" hidden>
+  <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="detail-title">
+    <h3 id="detail-title">Transfer</h3>
+    <dl class="fields" id="detail-fields"></dl>
+    <div class="breakdown" id="detail-breakdown" hidden></div>
+    <div class="detail-contexts" id="detail-contexts" hidden></div>
+    <div class="detail-requests" id="detail-requests" hidden></div>
+    <button type="button" id="detail-close">Close</button>
+  </div>
+</div>
+
+<script src="assets/app.js"></script>
+</body>
+</html>

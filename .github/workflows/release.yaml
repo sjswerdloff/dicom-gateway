@@ -1,0 +1,96 @@
+name: Release
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '.github/**'
+      - 'architecture/**'
+      - 'doc/**'
+      - 'README.md'
+      - '.gitignore'
+      - 'LICENSE'
+  release:
+    types:
+      - published
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            exe: ''
+            package: dicom-gateway-linux-amd64
+            asset: dicom-gateway-linux-amd64.tar.gz
+          - os: windows-latest
+            exe: .exe
+            package: dicom-gateway-windows-amd64
+            asset: dicom-gateway-windows-amd64.zip
+    runs-on: ${{ matrix.os }}
+    # Attaching the archive to the release needs write access.
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            libgl-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxkbcommon-dev \
+            pkg-config
+
+      # rustup installs the toolchain pinned in rust-toolchain.toml.
+      - name: Cache cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+
+      - name: Build release
+        run: cargo build --release
+
+      # One folder holding the gateway and the tray application, laid out as a
+      # deployment folder (see INSTALL.md).
+      - name: Stage the package
+        shell: bash
+        run: |
+          mkdir "${{ matrix.package }}"
+          cp "target/release/dicom-gateway${{ matrix.exe }}" \
+             "target/release/dicom-gateway-tray${{ matrix.exe }}" \
+             INSTALL.md README.md LICENSE \
+             "${{ matrix.package }}/"
+
+      - name: Create tar.gz
+        if: runner.os == 'Linux'
+        run: tar -czf "${{ matrix.asset }}" "${{ matrix.package }}"
+
+      - name: Create zip
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path "${{ matrix.package }}" -DestinationPath "${{ matrix.asset }}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          # The archive itself, not zipped again; the artifact takes the file's name.
+          path: ${{ matrix.asset }}
+          archive: false
+
+      - name: Attach archive to release
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release upload "${{ github.event.release.tag_name }}" "${{ matrix.asset }}" --clobber

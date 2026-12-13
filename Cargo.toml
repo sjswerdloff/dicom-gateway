@@ -1,48 +1,69 @@
 [package]
-name = "dicom-broker"
-version = "0.5.0"
+name = "dicom-gateway"
+version = "26.12.1"
 edition = "2024"
-description = "DICOM-to-DICOMWeb broker service"
+description = "DICOM<->DICOMWeb gateway service"
 
 [[bin]]
-name = "dicom-broker"
+name = "dicom-gateway"
 path = "src/main.rs"
 
 [[bin]]
-name = "dicom-broker-config"
-path = "src/bin/config_gui/mod.rs"
+name = "dicom-gateway-tray"
+path = "src/bin/service_gui/mod.rs"
+
+[features]
+# JPEG-LS decoding for rendered images, through CharLS (C++): opt-in, so the
+# default build — and the Windows one — needs no C++ toolchain (plan 36).
+jpegls = ["dicom-pixeldata/charls"]
 
 [dependencies]
 # DICOM Upper Layer (association / PDU)
-dicom-ul = { version = "0.9", features = ["sync-tls"] }
+dicom-ul = { version = "0.10", features = ["sync-tls"] }
 # DICOM objects, elements, transfer syntaxes
-dicom-object = "0.9"
-dicom-core = "0.9"
-dicom-encoding = "0.9"
-dicom-transfer-syntax-registry = "0.9"
-dicom-dictionary-std = { version = "0.9", features = ["sop-class"] }
+dicom-object = "0.10"
+dicom-core = "0.10"
+dicom-encoding = "0.10"
+# Token-level dataset reader for early-terminating UID extraction
+dicom-parser = "0.10"
+dicom-transfer-syntax-registry = "0.10"
+dicom-dictionary-std = { version = "0.10", features = ["sop-class"] }
 
-# DICOMweb client (QIDO-RS); brings reqwest 0.13 (rustls), serde_json
-dicom-web = "0.5"
 # DICOMweb JSON serialisation (shared between client and server paths)
-dicom-json = "0.9"
+dicom-json = "0.10"
+# Pixel data decoding and display conversion for rendered images (plan 36).
+# Pure-Rust codecs only, so the Windows build takes no C/C++ toolchain risk:
+# JPEG baseline/extended/lossless, RLE, JPEG 2000 (openjp2, a Rust port).
+dicom-pixeldata = { version = "0.10", default-features = false, features = ["image", "jpeg", "rle", "openjp2", "rayon"] }
+# Encodes rendered images; already built for the tray, through eframe.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 
-# HTTP client for WADO-RS (reqwest already transitive via dicom-web, but we need it directly)
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+# HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
+# "query" was previously unified in transitively via dicom-web (now removed).
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query", "gzip"] }
 futures-util = "0.3"
+# SIMD substring search for the WADO-RS multipart boundary scanner
+memchr = "2"
+# Reference-counted instance payloads (InstanceData.bytes) — clones are free
+bytes = "1"
 
 # Async runtime
 tokio = { version = "1", features = ["full"] }
 
 # Serialization / config
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-toml = "0.8"
+# float_roundtrip: DICOM JSON carries FD/FL values as JSON numbers, and the
+# default parser can land one ULP off, which a JSON STOW-RS would store.
+serde_json = { version = "1", features = ["float_roundtrip"] }
+toml = "1"
+# Parse FHIR If-None-Exist / search query strings (already in-tree via reqwest)
+form_urlencoded = "1"
 
 # Logging
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono"] }
 tracing-appender = "0.2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }
@@ -50,41 +71,111 @@ clap = { version = "4", features = ["derive"] }
 # HTTP server (DICOMWeb frontend)
 axum = "0.8"
 axum-server = { version = "0.8", features = ["tls-rustls"] }
-tower-http = { version = "0.6", features = ["cors", "trace"] }
+tower-http = { version = "0.7", features = ["add-extension", "cors", "trace"] }
 multer = "3"
 
 # TLS (shared between DICOMWeb HTTPS and DICOM-TLS)
 rustls = { version = "0.23", default-features = false, features = ["logging", "tls12", "std"] }
 rustls-pemfile = "2"
 rustls-native-certs = "0.8"
-x509-parser = "0.16"
-base64 = "0.22"
+# verify-aws: checks the signature of a CSR uploaded for onboarding (plan 31).
+x509-parser = { version = "0.18", features = ["verify-aws"] }
+base64 = "0.23"
+
+# Authentication
+# v10 requires an explicit crypto backend; reuse aws-lc-rs (already pulled in by rustls).
+jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+# Admin UI passwords. SHA-256 above hashes bearer tokens, which are already
+# high-entropy; a password needs a memory-hard KDF with a per-hash salt.
+argon2 = "0.6"
+sha2 = "0.11"
+hex = "0.4"
+rand = "0.10"
 
 # Error handling
 thiserror = "2"
 
 # Utilities
 anyhow = "1"
-rusqlite = { version = "0.39", features = ["bundled"] }
+# 0.40 pulls libsqlite3-sys 0.38, whose build script uses `cfg_select!`
+# (stable since Rust 1.95 — see rust-toolchain.toml pinning 1.96).
+rusqlite = { version = "0.40", features = ["bundled"] }
+uuid = { version = "1", features = ["v4"] }
 
 # TUI (terminal UI — used when stdout is a TTY)
 ratatui = "0.30"
 crossterm = { version = "0.29", features = ["event-stream"] }
 
-# Config GUI (dicom-broker-config binary)
-eframe = { version = "0.34", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
-egui = "0.34"
+# Config editing — used by the browser editor and the tray, so these live in the
+# library. `toml_edit` round-trips a configuration without losing its comments,
+# `rcgen` issues self-signed certificates and runs the gateway CA, `time`
+# dates them. aws-lc-rs rather than ring: only it generates RSA keys, which
+# onboarding offers for toolkits without ECDSA, and rustls already builds it.
 toml_edit = "0.25"
-rfd = "0.17"
-rcgen = "0.14"
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem", "x509-parser"] }
 time = "0.3"
+# Client onboarding bundle (plan 31): a PKCS#12 of the issued key and
+# certificate, and the ZIP it all ships in. Stored, not compressed — the
+# bundle is a few kilobytes, and no compression feature means no codec.
+p12-keystore = { version = "0.4", default-features = false }
+zip = { version = "9", default-features = false }
+# Names the TLS stream of an accepted DICOMWeb connection, whose client
+# certificate the identity binding reads (already built by axum-server).
+tokio-rustls = { version = "0.26", default-features = false }
+
+# Tray application (dicom-gateway-tray binary)
+eframe = { version = "0.38", default-features = false, features = ["clipboard", "default_fonts", "glow", "wayland", "x11"] }
+# `clipboard` is a separate feature since eframe 0.38 (before, it was always on);
+# without it ctx.copy_text() silently does nothing.
+# Since egui 0.38, `default_fonts` no longer bundles NotoEmoji / emoji-icon-font;
+# they moved behind `monochrome_emoji_fonts`, which eframe does not re-export.
+# Without them the tray's ▶ ⏹ ⟳ ⚠ 📄 🖵 🗑 render as boxes. Same crate as
+# eframe::egui; this entry only turns the feature on.
+egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
+# Opens log files / folders in the desktop's default handler.
+opener = "0.8"
+# Folder picker in the tray's New-instance wizard (plan 47). The default
+# features use the XDG desktop portal on Linux, not GTK, so the tray still
+# needs no GTK libraries; Windows uses the native dialog.
+rfd = "0.18"
+http-body = "1"
+rhai = { version = "1.26", features = ["sync"] }
+# Parses DICOM audit messages (PS3.15 A.5) for the audit repository; same
+# version the dependency tree already carries.
+quick-xml = "0.42"
 
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6.5"
 
+# Tray icon. On Linux this is ksni — a pure-Rust StatusNotifierItem
+# implementation over D-Bus, which is the protocol KDE and the GNOME
+# AppIndicator extension both speak. It avoids the GTK/libappindicator build
+# dependency that tray-icon would pull in on Linux.
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = { version = "0.3", features = ["tokio", "blocking"] }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+tray-icon = { version = "0.28", default-features = false }
+
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8"
+# Named pipe DACL for the observe endpoint — the default pipe security grants
+# read access to Everyone, which would expose transfer metadata locally.
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    # Per-action UAC elevation in the tray (ShellExecuteEx with the "runas"
+    # verb).  SHELLEXECUTEINFOW carries an HKEY field, so both the struct and
+    # the function sit behind the Registry feature rather than Shell alone.
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
-[patch.crates-io]
-dicom-ul = { path = "dicom-ul-patched" }
+# Full debug info made every test binary 400–500 MB and filled the disk within
+# days; line tables keep file:line in backtraces at a fraction of the size.
+[profile.dev]
+debug = "line-tables-only"

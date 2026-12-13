@@ -4,7 +4,7 @@
 
 ### 9.1.1 Common Modules
 
-The DICOM Broker does not create or modify DICOM objects. Received datasets are forwarded to the backend without attribute modification. The following attributes are read from incoming datasets for routing and indexing purposes only:
+The DICOM Gateway does not create or modify DICOM objects. Received datasets are forwarded to the backend without attribute modification. The following attributes are read from incoming datasets for routing and indexing purposes only:
 
 | Attribute | Tag | Used For |
 |-----------|-----|----------|
@@ -20,7 +20,7 @@ Not applicable.
 
 ### 9.1.3 Common Private Modules
 
-No private attributes are added by the broker. Private attributes present in received datasets are forwarded unchanged.
+No private attributes are added by the gateway. Private attributes present in received datasets are forwarded unchanged.
 
 ### 9.1.4 Coded Values
 
@@ -28,7 +28,9 @@ Not applicable.
 
 ## 9.2 Supported Storage SOP Classes
 
-The broker accepts C-STORE and stores (or forwards) all of the following SOP classes. No IOD-specific attribute validation is performed beyond what is needed for routing.
+The list below is the built-in set. It can be extended with further SOP Classes, including private (vendor) storage SOP Classes, through `[frontend.scp] extra_sop_classes`, or opened to any proposed class with `accept_unknown_sop_classes`. Instances of such classes are stored and forwarded like any other. The accepted set also limits which classes a C-GET SCU can retrieve from the gateway (see 5.2.5.2).
+
+The gateway accepts C-STORE and stores (or forwards) all of the following SOP classes. No IOD-specific attribute validation is performed beyond what is needed for routing.
 
 | SOP Class Name | SOP Class UID |
 |---------------|--------------|
@@ -116,6 +118,7 @@ The following attributes are used as query filters and/or returned in C-FIND res
 | Patient's Sex | (0010,0040) | CS | O | R |
 | Study Instance UID | (0020,000D) | UI | U | R |
 | Study ID | (0020,0010) | SH | O | R |
+| Referring Physician's Name | (0008,0090) | PN | O | R |
 
 **Series Level (QueryRetrieveLevel = SERIES):**
 
@@ -126,6 +129,10 @@ The following attributes are used as query filters and/or returned in C-FIND res
 | Series Description | (0008,103E) | LO | O | R |
 | Series Instance UID | (0020,000E) | UI | U | R |
 | Series Number | (0020,0011) | IS | O | R |
+| Series Date | (0008,0021) | DA | O | R |
+| Series Time | (0008,0031) | TM | O | R |
+| Performed Procedure Step Start Date | (0040,0244) | DA | O | R |
+| Performed Procedure Step Start Time | (0040,0245) | TM | O | R |
 | Study Instance UID | (0020,000D) | UI | U | R |
 
 **Instance Level (QueryRetrieveLevel = IMAGE):**
@@ -138,5 +145,47 @@ The following attributes are used as query filters and/or returned in C-FIND res
 | Instance Number | (0020,0013) | IS | O | R |
 | Series Instance UID | (0020,000E) | UI | U | R |
 | Study Instance UID | (0020,000D) | UI | U | R |
+| Patient ID | (0010,0020) | LO | O | R |
+| *any other attribute* | | | O¹ | O¹ |
 
 **Key:** R = Required; U = Unique key; O = Optional
+
+¹ Local Archive backend: any attribute of the stored instances, sequences
+included, can be a matching or return key at IMAGE level — provided the
+identifier names one Series Instance UID or one SOP Instance UID (a single
+value, no wildcards). See 9.4.
+
+### 9.4 Local Archive: keys the archive cannot answer
+
+The relay backends pass the identifier on unchanged. The Local Archive
+answers the keys listed above from its index, and at IMAGE level also
+returns Rows, Columns, Number of Frames, Bits Allocated and the RT Dose,
+Structure Set and Plan labels from it. For every other key it behaves as
+follows, whatever it has answered before:
+
+| Level | Return key (empty) | Matching key (with a value) |
+|-------|--------------------|-----------------------------|
+| STUDY, SERIES | Left out of the response | **Refused** |
+| IMAGE, with a single Series or SOP Instance UID | Read from the stored file | Matched on the stored file |
+| IMAGE, without one | **Refused** | **Refused** |
+
+A refused C-FIND gets a final C-FIND-RSP with status C000H (Unable to
+process) and an Error Comment (0000,0902) naming the attribute and the
+reason, for example `(300C,0060) needs SeriesInstanceUID or SOPInstanceUID
+in the query`. A refused QIDO-RS search gets `400 Bad Request` with the same
+text.
+
+Matching on file attributes follows PS3.4 C.2.2.2: single value, wildcard
+(`*`, `?`; ASCII case-insensitive, as on the indexed keys), universal, range
+on DA/TM/DT, list of UIDs, and sequence matching (an instance matches when
+any one item of its sequence matches every key of the query's single item).
+A sequence key is returned with each item cut down to the keys of the
+query's item; an empty query item returns the items whole. Values on binary
+VRs (OB, OW, US, FL, …) cannot be matched and are refused; Pixel Data,
+Overlay Data, Waveform Data and Encapsulated Document cannot be keys at all.
+Bulk values nested in a returned sequence are returned empty.
+
+Attributes of the query model rather than the instances — Instance
+Availability, Retrieve AE Title, Modalities in Study at IMAGE level, the
+Number of … Related … counts — are never read from files; as return keys
+they are left out where the level does not compute them.

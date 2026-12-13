@@ -6,9 +6,9 @@
 
 | Parameter | Value |
 |-----------|-------|
-| Maximum PDU size (receive) | 65535 bytes (configurable via `frontend.scp.max_pdu_length`) |
-| Maximum PDU size (send – SCU) | 65535 bytes |
-| Asynchronous operations | Not supported |
+| Maximum PDU size (receive) | 262144 bytes (configurable via `frontend.scp.max_pdu_length`) |
+| Maximum PDU size (receive – SCU) | 262144 bytes (configurable via `dimse_client.max_pdu_length`) |
+| Asynchronous operations | Not supported. A retrieve of many instances is instead split over several C-GET associations (`dimse_client.parallel_retrieve_threshold`, `dimse_client.retrieve_associations`). |
 | Extended Negotiation | Not supported; extended negotiation items from the SCU are silently ignored |
 | User Identity Negotiation | Not supported |
 | Implementation Class UID | Delegated to `dicom-ul` library (no explicitly registered UID) |
@@ -16,9 +16,9 @@
 
 ## 7.2 Specifications
 
-### 7.2.1 DICOM-BROKER-SCP Application Entity
+### 7.2.1 DICOM-GATEWAY-SCP Application Entity
 
-#### 7.2.1.1 Sequencing of Real-World Activities for DICOM-BROKER-SCP
+#### 7.2.1.1 Sequencing of Real-World Activities for DICOM-GATEWAY-SCP
 
 The SCP processes one DIMSE command at a time per association. Multiple concurrent associations are supported up to `max_associations`. Within a single association, commands are processed sequentially. The overall sequence is:
 
@@ -26,12 +26,14 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 2. Repeat: receive and dispatch DIMSE command until A-RELEASE-RQ or A-ABORT.
 3. On A-RELEASE-RQ: send A-RELEASE-RP and close.
 4. On internal error: send A-ABORT and close.
+5. On idle timeout (`idle_timeout_secs` elapsed with no inbound data): send A-ABORT and close. The timeout only runs while the SCP is waiting for peer data, so it never interrupts an active transfer.
 
-#### 7.2.1.2 Association Parameters of DICOM-BROKER-SCP
+#### 7.2.1.2 Association Parameters of DICOM-GATEWAY-SCP
 
 **Association Acceptance Policy:**
 - Any calling AE title is accepted (configurable allowlist in archive mode; see 6.2.7).
-- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded.
+- A-ASSOCIATE-RJ (Reason: Local Limit Exceeded) is sent if `max_associations` is exceeded, or if the requesting source IP is already at its per-peer cap. The per-peer cap is evaluated first, so one caller cannot exhaust the global pool and starve other AEs. By default that cap is elastic — `max_associations` divided by the number of peers connected — so a lone caller is limited only by `max_associations`.
+- The per-peer cap is keyed on source IP, not calling AE title: the association slot is claimed before the A-ASSOCIATE-RQ is read, so the AE title is not yet known at admission time.
 
 **Proposed/Accepted Presentation Contexts:**
 
@@ -48,7 +50,7 @@ The SCP processes one DIMSE command at a time per association. Multiple concurre
 
 #### 7.2.1.3 Association Initiation
 
-The DICOM-BROKER-SCP does not initiate associations for its primary role. As part of C-MOVE sub-operation forwarding, it initiates a C-STORE outbound association to the move destination (described under DIMSE SCU AE, §7.2.2).
+The DICOM-GATEWAY-SCP does not initiate associations for its primary role. As part of C-MOVE sub-operation forwarding, it initiates a C-STORE outbound association to the move destination (described under DIMSE SCU AE, §7.2.2).
 
 #### 7.2.1.4 Association Acceptance
 
@@ -79,7 +81,7 @@ The SCP accepts C-STORE-RQ for any Storage SOP class listed in 9. It forwards th
 #### 7.2.2.1 Sequencing of Real-World Activities
 
 The SCU backend is invoked by the BackendTrait interface. For each invocation, it:
-1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations).
+1. Acquires a connection semaphore permit (max `max_connections` concurrent outbound associations). The permit is held for the whole operation, including the full duration of a C-GET/C-MOVE transfer. Callers queue when the pool is full, in arrival order, and give up after `acquire_timeout_secs` so a queued caller can be told the gateway is busy instead of waiting indefinitely.
 2. Opens a new TCP connection and negotiates the association.
 3. Executes the requested DIMSE operation.
 4. Releases the association and the semaphore permit.
@@ -90,7 +92,7 @@ The SCU backend is invoked by the BackendTrait interface. For each invocation, i
 |-----------|-------|
 | Calling AE title | Configurable (`dimse_client.calling_ae_title`) |
 | Called AE title | Configurable (`dimse_client.called_ae_title`) |
-| Max PDU size | 65535 bytes |
+| Max PDU size (receive) | 262144 bytes (configurable via `dimse_client.max_pdu_length`); it also bounds the C-STORE PDUs a PACS sends back on a C-GET association, and applies to the C-MOVE sub-operation listener |
 
 #### 7.2.2.3 Association Initiation
 
