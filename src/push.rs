@@ -987,7 +987,7 @@ fn store_and_release<S: Read + Write + CloseSocket>(
 /// A-RELEASE-RP has arrived, so the release itself is done; on macOS closing the
 /// socket then fails with ENOTCONN when the peer closed first. That still counts
 /// as released. Every other error does not.
-fn release_completed(result: &Result<(), dicom_ul::association::Error>) -> bool {
+pub(crate) fn release_completed(result: &Result<(), dicom_ul::association::Error>) -> bool {
     match result {
         Ok(()) => true,
         Err(dicom_ul::association::Error::Close { source, .. }) => source.kind() == std::io::ErrorKind::NotConnected,
