@@ -3162,25 +3162,44 @@ impl PerfRecorder {
 
 #[cfg(test)]
 mod tests {
+    /// Sleeps for `ms` and returns how long the sleep really took, in µs. These tests
+    /// use sleeps as stand-in work and assert against the measured durations, not
+    /// the nominal ones: macOS stretches short sleeps of a QoS-clamped process
+    /// (a launchd service, a CI runner) by 25-40 ms, which made nominal bounds fail
+    /// there while the accounting itself was right.
+    fn sleep_ms(ms: u64) -> u64 {
+        let started = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        elapsed_us(started)
+    }
+
+    fn elapsed_us(started: std::time::Instant) -> u64 {
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// How far the meter's own clock may differ from the test's around the same work.
+    const SLACK_US: u64 = 5_000;
     /// A read of a file-backed instance made while it is being sent counts as
     /// file work and backend time, and is left out of the delivery around it.
     #[tokio::test]
     async fn streamed_reads_count_as_backend_and_file_not_delivery() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::archive() }).await;
         let backend_before = meter.0.backend_us.load(Relaxed);
-        meter.delivery(|| {
-            phases.streamed_read(|| std::thread::sleep(Duration::from_millis(30)));
-            std::thread::sleep(Duration::from_millis(10));
-        });
+        let (read, rest) = meter.delivery(|| (phases.streamed_read(|| sleep_ms(30)), sleep_ms(10)));
         let file = meter.phase_total(super::Phase::File);
         let backend = meter.0.backend_us.load(Relaxed) - backend_before;
         let delivery = meter.0.delivery_us.load(Relaxed);
-        assert!(file >= 30_000 && backend >= 30_000, "file {file} µs, backend {backend} µs");
-        assert!((10_000..25_000).contains(&delivery), "delivery {delivery} µs must leave the read out");
+        assert!(
+            file + SLACK_US >= read && backend + SLACK_US >= read,
+            "file {file} µs, backend {backend} µs; the read took {read} µs"
+        );
+        assert!(
+            delivery.abs_diff(rest) <= SLACK_US,
+            "delivery {delivery} µs must leave the {read} µs read out (the rest took {rest} µs)"
+        );
     }
 
     /// File work running several at once counts the wall time it covers, not
@@ -3188,26 +3207,31 @@ mod tests {
     /// wait they are part of. Work one after the other still adds up.
     #[tokio::test]
     async fn overlapping_file_work_counts_the_wall_time_it_covers() {
-        use std::time::Duration;
-
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::archive() }).await;
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                let phases = phases.clone();
-                s.spawn(move || phases.file(|| std::thread::sleep(Duration::from_millis(40))));
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let reads: Vec<_> = (0..4)
+                .map(|_| {
+                    let phases = phases.clone();
+                    s.spawn(move || phases.file(|| sleep_ms(40)))
+                })
+                .collect();
+            reads.into_iter().map(|r| r.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.phase_total(super::Phase::File);
         assert!(
-            (40_000..120_000).contains(&overlapped),
-            "four overlapping 40 ms reads cover ~40 ms, not 160: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "four overlapping reads cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
-        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
-        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
+        let one_after_the_other = phases.file(|| sleep_ms(40)) + phases.file(|| sleep_ms(40));
         let sequential = meter.phase_total(super::Phase::File) - overlapped;
-        assert!(sequential >= 80_000, "reads one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "reads one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// C-STOREs sent over parallel associations count the wall time they
@@ -3216,24 +3240,26 @@ mod tests {
     #[test]
     fn overlapping_deliveries_count_the_wall_time_they_cover() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
-        std::thread::scope(|s| {
-            for _ in 0..2 {
-                s.spawn(|| meter.delivery(|| std::thread::sleep(Duration::from_millis(60))));
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let sends: Vec<_> = (0..2).map(|_| s.spawn(|| meter.delivery(|| sleep_ms(60)))).collect();
+            sends.into_iter().map(|d| d.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.0.delivery_us.load(Relaxed);
         assert!(
-            (60_000..110_000).contains(&overlapped),
-            "two overlapping 60 ms deliveries cover ~60 ms, not 120: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "two overlapping deliveries cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
-        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
-        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
+        let one_after_the_other = meter.delivery(|| sleep_ms(30)) + meter.delivery(|| sleep_ms(30));
         let sequential = meter.0.delivery_us.load(Relaxed) - overlapped;
-        assert!(sequential >= 60_000, "deliveries one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "deliveries one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// Parallel retrieve associations count the wall time their phases cover,
@@ -3241,32 +3267,39 @@ mod tests {
     /// backend wait it is part of. Associations one after the other add up.
     #[tokio::test]
     async fn overlapping_dimse_associations_count_the_wall_time_they_cover() {
-        use std::time::Duration;
-
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
-        std::thread::scope(|s| {
-            for _ in 0..3 {
-                let req = phases.request(super::RequestKind::CGet);
-                s.spawn(move || {
-                    let _driving = req.driver().enter();
-                    super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
-                });
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let handshakes: Vec<_> = (0..3)
+                .map(|_| {
+                    let req = phases.request(super::RequestKind::CGet);
+                    s.spawn(move || {
+                        let _driving = req.driver().enter();
+                        super::dimse::associating(|| sleep_ms(40))
+                    })
+                })
+                .collect();
+            handshakes.into_iter().map(|h| h.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.phase_total(super::Phase::Associate);
         assert!(
-            (40_000..110_000).contains(&overlapped),
-            "three overlapping 40 ms handshakes cover ~40 ms, not 120: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "three overlapping handshakes cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
+        let mut one_after_the_other = 0;
         for _ in 0..2 {
             let req = phases.request(super::RequestKind::CGet);
             let _driving = req.driver().enter();
-            super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
+            one_after_the_other += super::dimse::associating(|| sleep_ms(40));
         }
         let sequential = meter.phase_total(super::Phase::Associate) - overlapped;
-        assert!(sequential >= 80_000, "handshakes one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "handshakes one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// The wait for the peer's first response and the bandwidth after it are
@@ -3277,29 +3310,30 @@ mod tests {
     #[tokio::test]
     async fn a_slow_consumer_is_delivery_not_stream() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
         let mut req = phases.request(super::RequestKind::CGet);
-        {
+        let (mut receives, mut consumed) = (0, 0);
+        let thinking = {
             let _driving = req.driver().enter();
             super::dimse::requested();
             // The PACS thinks for 30 ms, then sends two instances of 10 ms
             // each; the consumer takes 50 ms over each of them.
-            super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(30)));
+            let thinking = super::dimse::receiving(|| sleep_ms(30));
             for _ in 0..2 {
-                super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(10)));
+                receives += super::dimse::receiving(|| sleep_ms(10));
                 super::dimse::received(4096);
-                meter.delivery(|| std::thread::sleep(Duration::from_millis(50)));
+                consumed += meter.delivery(|| sleep_ms(50));
             }
-        }
+            thinking
+        };
         let wait = meter.phase_total(super::Phase::Wait);
         let stream = meter.phase_total(super::Phase::Stream);
         let delivery = meter.0.delivery_us.load(Relaxed);
-        assert!((30_000..45_000).contains(&wait), "the PACS thinking is the wait: {wait} µs");
-        assert!((20_000..40_000).contains(&stream), "only the receives are stream: {stream} µs");
-        assert!(delivery >= 100_000, "the consumer's time is delivery: {delivery} µs");
+        assert!(wait.abs_diff(thinking) <= SLACK_US, "the PACS thinking ({thinking} µs) is the wait: {wait} µs");
+        assert!(stream.abs_diff(receives) <= SLACK_US, "only the receives ({receives} µs) are stream: {stream} µs");
+        assert!(delivery + SLACK_US >= consumed, "the consumer's time ({consumed} µs) is delivery: {delivery} µs");
 
         // The row carries the first response and the bytes the drive reported.
         req.complete();
