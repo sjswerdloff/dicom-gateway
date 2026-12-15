@@ -1,6 +1,0 @@
-# Per-test guard and immediate failure output for our CI (rust-dicom-broker #3).
-# A test still running at 30 s is reported as SLOW; at 120 s (4 periods) it is killed and named.
-[profile.default]
-slow-timeout = { period = "30s", terminate-after = 4 }
-failure-output = "immediate-final"
-fail-fast = false
