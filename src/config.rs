@@ -1514,9 +1514,6 @@ pub struct AdminConfig {
     /// Permit the UI to write the configuration file.
     #[serde(default = "default_true")]
     pub allow_config_write: bool,
-    /// Permit the UI to ask the service to restart itself.
-    #[serde(default = "default_true")]
-    pub allow_restart: bool,
     /// Serve `/api/backend/auth-token`, which replaces the relaying backend's
     /// fallback `auth_token` at runtime, without a restart (plan 40). The
     /// endpoint takes no session and no CSRF header, so a rotator script can
@@ -1551,7 +1548,6 @@ impl Default for AdminConfig {
             tls_client_ca: None,
             session_ttl_minutes: default_session_ttl_minutes(),
             allow_config_write: true,
-            allow_restart: true,
             allow_token_api: false,
             allow_network_without_login: false,
             allow_network_without_tls: false,
@@ -1939,7 +1935,8 @@ fn is_valid_uid(uid: &str) -> bool {
 }
 
 /// What a PEM file has to hold for the loader that will read it.
-enum Pem {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pem {
     Certificates,
     PrivateKey,
     Crls,
@@ -1950,7 +1947,7 @@ enum Pem {
 /// The listeners read this material while coming up and refuse to start
 /// without it, so the same reading done here turns "the service did not come
 /// back" into a message naming the file, at the moment the path is typed.
-fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
+pub(crate) fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
     let pem = std::fs::read(path)
         .map_err(|e| anyhow!("{key}: cannot read {}: {e}", path.display()))?;
     match kind {
@@ -3087,6 +3084,13 @@ move_port = 11113
         assert!(cfg.admin.socket_addr().unwrap().ip().is_loopback());
         // A disabled UI refuses nothing; there is nothing to refuse.
         assert!(cfg.admin.listen_refusal().is_none());
+    }
+
+    #[test]
+    fn a_file_still_setting_the_removed_allow_restart_loads() {
+        // `[admin] allow_restart` was declared but never read (plan 49).
+        let cfg = parse("[admin]\nenabled = true\nallow_restart = false\n");
+        assert!(cfg.admin.enabled);
     }
 
     #[test]

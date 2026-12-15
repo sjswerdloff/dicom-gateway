@@ -230,6 +230,49 @@ A DICOMweb or admin listener behind a reverse proxy that does TLS on the same ho
 
 ---
 
+## Renewing certificates
+
+The gateway reads its certificates at startup. When a certificate file is replaced, for example by an EST client that renews it, the gateway notices and restarts itself, the same way it does when `config.toml` changes. The renewing side needs no script, API call or right to control the service: it only replaces the files.
+
+### What the renewing service has to do
+
+- Replace the files **at the same paths** that `config.toml` names.
+- Write **PEM**. EST (RFC 7030) delivers PKCS#7, so it has to be converted.
+- Put the **whole chain** in the certificate file: the gateway's certificate first, then any intermediate CAs.
+- Write the private key **unencrypted**, readable by the gateway's service account and by nobody else who does not need it.
+- Preferably write each file to a temporary file in the same folder and rename it into place.
+
+Peers that trust the gateway's exact certificate rather than the CA that issued it reject the renewed certificate. Switch them to the CA before the first renewal.
+
+### What happens on a renewal
+
+The gateway reads the watched files every 10 seconds. Once two reads in a row agree and differ from what it started with, it builds every TLS configuration from the new files, as a startup would. If that succeeds, it logs `Certificate files changed — restarting` with the names of the changed files and the new frontend certificate's expiry date, and restarts. A renewal is noticed 10 to 30 seconds after the files are in place; on Windows the SCM adds its restart delay.
+
+If the new files do not work, the gateway keeps running with the certificates it has loaded and logs one warning: `Certificate files changed but cannot be used`. Typical causes are a certificate written before its new key, a missing or empty file, and a file that is not PEM. It looks again when the files change, so a certificate whose key follows a moment later restarts the gateway once the key is there. A file rewritten with the same contents, or merely touched, changes nothing.
+
+Like a configuration save, a restart ends admin sessions and interrupts running DIMSE associations and HTTP requests. Senders retry; see [Operations](06_operations.md#automatic-restarts).
+
+Watched, where the configuration uses them:
+
+| Files | Used when |
+|---|---|
+| `[frontend]` `tls_cert`, `tls_key` | TLS is on for an active frontend, for `[atna.repository] listen_tls`, or as the fallback client certificate of `[atna.audit]` |
+| `[frontend] tls_client_ca` | Client authentication is on for an active frontend, or for `listen_tls`, or as the admin UI's fallback |
+| `[admin]` `tls_cert`, `tls_key`, `tls_client_ca` | The admin UI runs with TLS / requires client certificates |
+| `[dicomweb]` `tls_ca_cert`, `tls_client_cert`, `tls_client_key` | The DICOMweb backend is in use |
+| `[fhir]` `tls_ca_cert`, `tls_client_cert`, `tls_client_key`, `[fhir.oauth] tls_ca_cert` | Remote FHIR push |
+| `[atna.audit]` `tls_ca_cert`, `tls_client_cert`, `tls_client_key` | The audit sender uses TLS |
+
+Not watched:
+
+- **`[dimse_client]` and `[[move_destinations]]` certificates.** They are read again for every new association, so a renewed file is used without a restart.
+- **`[pki]` files.** They issue client certificates and are read when they do.
+- **`[frontend] tls_crl`.** CAs reissue CRLs on a schedule, often daily, and each would interrupt running transfers. The CRL the Clients page writes comes with a configuration save, which restarts the gateway anyway. **A CRL of your own CA needs a restart** to take effect.
+
+A part that already could not use its certificates at startup, such as an admin UI that did not start, does not hold back a renewal of the others.
+
+---
+
 ## Generating a self-signed certificate (for testing)
 
 On a desktop, use the tray's **Certificate** menu: **Frontend listeners…** creates a pair for the DIMSE and DICOMWeb listeners, **Admin UI…** one for the browser admin UI. Both write the files next to the configuration and set the paths in it, and both work while the instance is stopped. See [Certificates from the tray](06_operations.md#certificates-from-the-tray).

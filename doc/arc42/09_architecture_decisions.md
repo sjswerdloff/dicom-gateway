@@ -13,7 +13,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [07](#adr-07-frontend-mtls-enforced-at-the-handshake-fail-closed) | Frontend mTLS at the handshake, fail closed | Accepted |
 | [08](#adr-08-authenticate-for-the-archive-relay-for-gateway-backends) | Authenticate for the archive, relay for gateway backends | Accepted |
 | [09](#adr-09-one-snapshot-many-views) | One snapshot, many views | Accepted |
-| [10](#adr-10-configuration-changes-apply-by-restart) | Configuration changes apply by restart | Accepted (Windows gap) |
+| [10](#adr-10-configuration-changes-apply-by-restart) | Configuration changes apply by restart | Accepted |
 | [11](#adr-11-admin-ui-in-process-on-its-own-listener) | Admin UI in-process on its own listener | Accepted |
 | [12](#adr-12-shed-load-at-the-edge-share-backend-pools-per-operation) | Shed load at the edge, share pools per operation | Accepted |
 | [13](#adr-13-non-standard-extensions-are-opt-in-and-archive-only) | Non-standard extensions opt-in, archive-only | Accepted |
@@ -138,9 +138,11 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 **Context:** Hot-reloading every component (listeners, TLS, pools, backends) would be complex and error-prone. Two editors write the file.
 
-**Decision:** The gateway polls its config file's mtime every 2 s. On a change it shuts down gracefully and restarts: `exec()` on Unix, spawn-and-exit elsewhere. The editors validate before writing, keep a `.bak`, and write atomically by rename. The admin UI waits for a new process to answer before it reloads.
+**Decision:** The gateway polls its config file's mtime every 2 s. On a change it shuts down gracefully and restarts: `exec()` on Unix, spawn-and-exit in the foreground on Windows, and exit code 3 under the SCM, whose recovery actions start the service again (plan 27). The editors validate before writing, keep a `.bak`, and write atomically by rename. The admin UI waits for a new process to answer before it reloads.
 
-**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save. **Gap:** a Windows SCM service does not come back after the process spawn-exit (plan 27, not built).
+Renewed certificates take the same path (plan 49). A second watcher hashes the TLS files read once at startup every 10 s (`src/cert_watch.rs`). Unlike the config file, nobody waits for the result of a renewal, a certificate and its key are replaced one after the other, and some components fall back quietly on unusable material (the admin UI does not start, FHIR push loses its pinned CA). So the watcher restarts only when two reads agree and every TLS configuration that worked at startup builds from the new files with the startup builders; otherwise it warns once per set of contents and keeps running. CRLs are not watched, since CAs reissue them on a schedule; the DIMSE client and C-MOVE destination certificates are read per association and need no restart.
+
+**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save and on a certificate renewal. A renewing service needs no rights over the gateway's service, only over the files. An operator's own CRL still needs a manual restart.
 
 ---
 

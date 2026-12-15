@@ -35,10 +35,10 @@ There is no built-in support for splitting secrets out of the main file (e.g., `
 
 The configuration can now change without anyone logging on to the host:
 
-- The **admin UI** writes `config.toml` through the shared `config_edit` library and can ask the service to restart. Both are on by default (`allow_config_write`, `allow_restart`) and can be switched off in `[admin]`.
+- The **admin UI** writes `config.toml` through the shared `config_edit` library and which restarts the instance. Writing is on by default and can be switched off in `[admin]` (`allow_config_write`).
 - The **tray** certificate dialog writes certificate and key files and points the config at them.
 - The **tray** New-instance dialog (plan 47) writes a new `<name>.toml` and creates its archive folder. It never overwrites a file. The file switches on the admin UI on `127.0.0.1` with `allow_config_write` at its default (on). When the operator gives an account, its password is written only as an argon2id hash, and the plaintext never reaches the disk. When no account is given, the UI runs without a login, and any local user can open it and rewrite the configuration (see "Admin UI without login is open to DNS rebinding" in [§8](08_findings_management.md)). The dialog says so next to the optional account fields, but does not require one.
-- On **Linux**, a file watcher restarts the process whenever `config.toml` changes, whoever changed it. On Windows this restart does not yet work under the SCM (plan 27).
+- A file watcher restarts the process whenever `config.toml` changes, whoever changed it, on Linux and under the Windows SCM (plan 27). A second watcher restarts it when a certificate file read at startup is replaced by a usable one (plan 49), so whoever can write those files can also make the gateway restart. That adds little: write access to the private key already lets them impersonate the gateway.
 
 This moves `T2` / `T7` from "host access" to "admin UI access". An attacker who gets an admin session can switch off `[auth]`, point a backend at their own server, or add a CA, and the change is live within seconds. The admin UI's own controls ([§8](08_findings_management.md)) are therefore as important as the file permissions. Saves are logged with the operator's name, which gives `R4` a partial answer, but the log does not keep the previous configuration.
 

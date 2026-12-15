@@ -15,6 +15,7 @@ mod app_state;
 mod archive_browser;
 mod audit;
 mod auth;
+mod cert_watch;
 mod config;
 mod error;
 mod dimse;
@@ -196,6 +197,10 @@ fn main() -> Result<()> {
 
             let restart_requested = Arc::new(AtomicBool::new(false));
 
+            // Before the listeners and the admin UI read their certificates,
+            // so a file replaced while they start is seen as a change.
+            let cert_baseline = cert_watch::Baseline::take(&config, &config_path);
+
             // Create channels before the runtime so the TUI thread can be
             // joined after block_on returns (guaranteeing terminal cleanup).
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -255,8 +260,9 @@ fn main() -> Result<()> {
                 spawn_config_watcher(
                     config_path.clone(),
                     Arc::clone(&stop_tx),
-                    restart_requested_for_watcher,
+                    Arc::clone(&restart_requested_for_watcher),
                 );
+                cert_watch::spawn(cert_baseline, Arc::clone(&stop_tx), restart_requested_for_watcher);
 
                 if let Some(endpoint) = observe_endpoint {
                     observe::spawn(
