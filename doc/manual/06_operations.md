@@ -138,7 +138,7 @@ The tray's per-instance **Certificate** menu creates a self-signed certificate a
 
 The dialog is filled in from the configuration: the common name is the instance name, and the listener's bind address is added to `localhost`, `127.0.0.1` and `::1` as a subject alternative name unless it is a wildcard. The certificate is valid for ten years from today. The files go next to the `.toml` and are referenced relative to it. On Linux the key is readable by its owner only.
 
-The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. On Linux a running instance restarts itself to pick the change up; on Windows, restart it from the tray.
+The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. A running instance restarts itself to pick the change up.
 
 **Issue from the gateway CA** (frontend only) signs the certificate with the instance's gateway CA instead, and creates the CA if there is none yet. The pair is written to `pki/<instance>/server.pem` and `server.key`, the same files the Clients page's **Issue server certificate** writes. Clients onboarded on the Clients page trust `ca.pem`, so they need nothing new when this certificate is renewed. The option is ticked by default once the CA exists. See [Onboarding clients](09_clients.md#server-certificate-from-the-gateway-ca).
 
@@ -306,6 +306,17 @@ dicom-gateway.exe uninstall  # remove the service
 ```
 
 Alternatively use `services.msc` or PowerShell's `Start-Service` / `Stop-Service`.
+
+### Automatic restarts
+
+An instance restarts itself, without anyone controlling the service, when
+
+- its configuration file changes: a save in the browser or the tray, or an edit by hand, and
+- a certificate file it read at startup is replaced by a usable one, typically by a service that renews it. See [Renewing certificates](05_tls.md#renewing-certificates).
+
+On Linux the process replaces itself and keeps its PID, so systemd sees no restart. On Windows the service stops with exit code 3 and the SCM starts it again.
+
+A restart ends admin sessions and interrupts running DIMSE associations and HTTP requests. Senders that retry, as most modalities and PACS do, deliver after the restart. Schedule certificate renewals for quiet hours if interruptions matter.
 
 ---
 

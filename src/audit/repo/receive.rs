@@ -251,6 +251,22 @@ impl Shared {
     }
 }
 
+/// Server TLS of the `listen_tls` receiver: the frontend's certificate, and a
+/// client certificate is required.
+pub fn server_tls(config: &Config) -> Result<rustls::ServerConfig> {
+    let fe = &config.frontend;
+    let (cert, key) = fe.tls_cert.as_deref().zip(fe.tls_key.as_deref()).context("[atna.repository] listen_tls needs [frontend] tls_cert and tls_key")?;
+    crate::frontend_tls::build_server_tls(
+        cert,
+        key,
+        &RECEIVER_VERSIONS,
+        FrontendClientAuthMode::Required,
+        fe.tls_client_ca.as_deref(),
+        fe.tls_crl.as_deref(),
+    )
+    .context("[atna.repository] listen_tls")
+}
+
 /// Bind the configured listeners and start receiving. Fails when a listener
 /// cannot be bound or its TLS cannot be built: an instance configured as an
 /// ARR does not run without its receiver.
@@ -274,17 +290,7 @@ pub async fn start(
     let mut listeners = Vec::new();
 
     if let Some(addr) = status.tls_addr() {
-        let fe = &config.frontend;
-        let (cert, key) = fe.tls_cert.as_deref().zip(fe.tls_key.as_deref()).context("[atna.repository] listen_tls needs [frontend] tls_cert and tls_key")?;
-        let tls = crate::frontend_tls::build_server_tls(
-            cert,
-            key,
-            &RECEIVER_VERSIONS,
-            FrontendClientAuthMode::Required,
-            fe.tls_client_ca.as_deref(),
-            fe.tls_crl.as_deref(),
-        )
-        .context("[atna.repository] listen_tls")?;
+        let tls = server_tls(config)?;
         let listener = TcpListener::bind(addr).await.with_context(|| format!("Cannot listen for audit messages on {addr} (TLS)"))?;
         ReceiverStatus::bound(&status.listen_tls, listener.local_addr());
         info!(addr = %listener.local_addr().unwrap_or(addr), "Receiving audit messages over TLS (RFC 5425)");

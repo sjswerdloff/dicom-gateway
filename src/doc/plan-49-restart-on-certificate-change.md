@@ -1,6 +1,6 @@
 # Plan 49 — Restart when a certificate changes
 
-> *Status: written 2026-12-13, nothing implemented.*
+> *Status: written 2026-12-13; steps 1–5 implemented 2026-12-15, unit-tested, not verified on a live instance.*
 
 ## Problem
 

@@ -62,6 +62,28 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 
 // ── Push client ───────────────────────────────────────────────────────────────
 
+/// The push client's HTTP client, pinned to the configured CAs and carrying
+/// the client certificate. An error here is what [`FhirPushClient::new`]
+/// falls back from; the certificate watcher (plan 49) refuses on it instead.
+pub fn build_http_client(cfg: &FhirConfig) -> anyhow::Result<reqwest::Client> {
+    // Collect all CA cert paths the push client needs to trust: FHIR
+    // endpoint + (optional) OAuth token endpoint. The pinning verifier
+    // accepts any matching cert in the chain, so unioning is safe even
+    // when both files contain distinct self-signed CAs.
+    let mut ca_paths: Vec<&std::path::Path> = Vec::new();
+    if let Some(p) = cfg.tls_ca_cert.as_deref() {
+        ca_paths.push(p);
+    }
+    if let Some(p) = cfg.oauth.as_ref().and_then(|o| o.tls_ca_cert.as_deref()) {
+        ca_paths.push(p);
+    }
+    tls::build_reqwest_client_multi_pin(
+        &ca_paths,
+        cfg.tls_client_cert.as_deref(),
+        cfg.tls_client_key.as_deref(),
+    )
+}
+
 struct FhirPushClient {
     endpoint: String,
     oauth: Option<FhirOAuthConfig>,
@@ -71,23 +93,7 @@ struct FhirPushClient {
 
 impl FhirPushClient {
     fn new(cfg: &FhirConfig) -> Self {
-        // Collect all CA cert paths the push client needs to trust: FHIR
-        // endpoint + (optional) OAuth token endpoint. The pinning verifier
-        // accepts any matching cert in the chain, so unioning is safe even
-        // when both files contain distinct self-signed CAs.
-        let mut ca_paths: Vec<&std::path::Path> = Vec::new();
-        if let Some(p) = cfg.tls_ca_cert.as_deref() {
-            ca_paths.push(p);
-        }
-        if let Some(p) = cfg.oauth.as_ref().and_then(|o| o.tls_ca_cert.as_deref()) {
-            ca_paths.push(p);
-        }
-
-        let http = match tls::build_reqwest_client_multi_pin(
-            &ca_paths,
-            cfg.tls_client_cert.as_deref(),
-            cfg.tls_client_key.as_deref(),
-        ) {
+        let http = match build_http_client(cfg) {
             Ok(c) => c,
             Err(e) => {
                 warn!(

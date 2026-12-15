@@ -5,11 +5,12 @@ The sequence diagrams for query, retrieve and SEND-RS as a client sees them are 
 ## 6.1 Startup
 
 1. Parse the CLI, load `config.toml`, bring up logging (stdout or rotated file), then run `validate`. An invalid config stops the process with a message naming the table and field. An admin-UI problem only refuses the admin listener.
-2. Build the Tokio runtime and the `Backend`. The DIMSE backend loads its learned SOP classes, opens its retrieve cache and binds the shared C-MOVE listener. A DICOMweb backend with `encoding = "binary"` behind a frontend offering JSON opens a retrieve cache too.
-3. The archive backend opens SQLite and schedules **reconcile** in the background, so listeners accept requests immediately while the index and files are synced.
-4. The DIMSE SCP compiles every `[[frontend.scp.pipelines]]` script. One that does not compile, or defines none of the hooks, stops the SCP from starting. Parameters that do not match the script's `parameters()` only log a warning. A pipeline with `on_settled` starts its timer task.
-5. Start the configured listeners: DIMSE SCP, DICOMweb (+ FHIR), admin UI, archive browser, observe endpoint.
-6. Start the config watcher (mtime poll, 2 s).
+2. Take the certificate baseline: the TLS files this configuration reads once at startup, their SHA-256 hashes, and which of the TLS configurations built from them work (plan 49). Taken before anything else reads a certificate, so a file replaced during startup counts as a change.
+3. Build the Tokio runtime and the `Backend`. The DIMSE backend loads its learned SOP classes, opens its retrieve cache and binds the shared C-MOVE listener. A DICOMweb backend with `encoding = "binary"` behind a frontend offering JSON opens a retrieve cache too.
+4. The archive backend opens SQLite and schedules **reconcile** in the background, so listeners accept requests immediately while the index and files are synced.
+5. The DIMSE SCP compiles every `[[frontend.scp.pipelines]]` script. One that does not compile, or defines none of the hooks, stops the SCP from starting. Parameters that do not match the script's `parameters()` only log a warning. A pipeline with `on_settled` starts its timer task.
+6. Start the configured listeners: DIMSE SCP, DICOMweb (+ FHIR), admin UI, archive browser, observe endpoint.
+7. Start the config watcher (mtime poll, 2 s) and the certificate watcher (hash poll, 10 s; not started when no file is watched). The certificate watcher restarts only once two reads agree and every TLS configuration that worked at startup builds from the new files; otherwise it logs one warning per set of contents and keeps the loaded certificates. See ADR-10.
 
 ## 6.2 Admission
 

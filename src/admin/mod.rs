@@ -158,7 +158,7 @@ fn browse_roots(config: &Config, config_path: &Path) -> Vec<std::path::PathBuf> 
 /// silently produced an HTTPS listener, leaving the operator to guess the
 /// scheme — and a browser sent to the wrong one is answered with a TLS alert
 /// that renders as line noise.
-fn tls_config(config: &Config, config_path: &Path) -> Result<Option<Arc<rustls::ServerConfig>>> {
+pub(crate) fn tls_config(config: &Config, config_path: &Path) -> Result<Option<Arc<rustls::ServerConfig>>> {
     let admin = &config.admin;
 
     let Some((cert, key)) = admin.tls_material() else {
