@@ -162,7 +162,7 @@ tray-icon = { version = "0.28", default-features = false }
 windows-service = "0.8"
 # Named pipe DACL for the observe endpoint — the default pipe security grants
 # read access to Everyone, which would expose transfer metadata locally.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
