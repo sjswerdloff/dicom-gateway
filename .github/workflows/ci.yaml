@@ -12,19 +12,49 @@ on:
       - '.gitignore'
       - 'LICENSE'
   # Pull requests, dependabot's included, are checked before they are merged.
+  # No paths-ignore here: "build-and-test" is a required check, and a
+  # workflow that never starts leaves a docs-only pull request blocked
+  # forever. The changes job below skips the builds instead; a job skipped
+  # by its condition counts as passed for required checks.
   pull_request:
-    paths-ignore:
-      - 'architecture/**'
-      - 'doc/**'
-      - 'README.md'
-      - '.gitignore'
-      - 'LICENSE'
 
 permissions:
   contents: read
 
 jobs:
+  # Decides whether a pull request touches more than documentation.
+  # Keep the patterns in step with paths-ignore under push.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.filter.outputs.code }}
+
+    steps:
+      # A pull request checks out its merge commit; its first parent is the
+      # tip of the base branch, so two commits are enough to diff.
+      - uses: actions/checkout@v7
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          code=false
+          while IFS= read -r path; do
+            case "$path" in
+              architecture/*|doc/*|README.md|.gitignore|LICENSE) ;;
+              *) code=true; echo "code change: $path" ;;
+            esac
+          done < <(git diff --name-only HEAD^1 HEAD)
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
   build-and-test:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
 
     steps:
@@ -57,6 +87,8 @@ jobs:
   # so the Linux job alone does not see it. A job of its own, not a matrix,
   # so the check above keeps the name "build-and-test" that rules require.
   windows:
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: windows-latest
 
     steps:
