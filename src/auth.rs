@@ -60,7 +60,8 @@ pub fn generate_secret_key() -> String {
 pub fn generate_token(secret_key_hex: &str, ae_title: &str, exp: Option<u64>) -> Result<String> {
     let key_bytes = hex::decode(secret_key_hex)
         .map_err(|e| anyhow::anyhow!("Invalid secret key hex: {e}"))?;
-    let key = EncodingKey::from_secret(&key_bytes);
+    let key = EncodingKey::from_secret(&key_bytes)
+        .map_err(|e| anyhow::anyhow!("Invalid JWT signing key: {e}"))?;
     let claims = GatewayClaims {
         sub: ae_title.to_string(),
         iat: std::time::SystemTime::now()
@@ -100,7 +101,8 @@ pub fn validate_token(auth: &AuthConfig, token: &str) -> Result<String, AuthErro
         validation.leeway = 0;
         validation.validate_exp = true;
         validation.set_required_spec_claims(&["exp", "sub"]);
-        decode::<GatewayClaims>(token, &DecodingKey::from_secret(&key), &validation)
+        let key = DecodingKey::from_secret(&key).map_err(|_| AuthError::Unauthorized)?;
+        decode::<GatewayClaims>(token, &key, &validation)
             .map_err(|_| AuthError::Unauthorized)?;
     }
 

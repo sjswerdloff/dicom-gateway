@@ -33,7 +33,7 @@ use dicom_core::{
     value::DataSetSequence,
     DataElement, DicomValue, Length, PrimitiveValue, Tag, VR,
 };
-use dicom_object::{meta::FileMetaTable, InMemDicomObject};
+use dicom_object::InMemDicomObject;
 use dicom_parser::dataset::{lazy_read::LazyDataSetReader, DataToken, LazyDataToken};
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
 
@@ -170,10 +170,9 @@ pub fn read_metadata(path: &Path, ts_hint: &str) -> Result<InstanceMeta> {
 
     let head = whole.read(0, HEADER_PROBE).with_context(context)?;
     let (ts_uid, dataset_start) = if head.len() >= 132 && &head[128..132] == b"DICM" {
-        let mut cursor = io::Cursor::new(&head[128..]);
-        let meta = FileMetaTable::from_reader(&mut cursor)
-            .map_err(|e| anyhow!("Bad File Meta group in {}: {e}", path.display()))?;
-        (meta.transfer_syntax().trim_end_matches('\0').to_string(), 128 + cursor.position())
+        let (ts_uid, start) = crate::archive::part10::parse_part10_header(&head)
+            .ok_or_else(|| anyhow!("Bad File Meta group in {}", path.display()))?;
+        (ts_uid, start as u64)
     } else {
         (ts_hint.to_string(), 0)
     };

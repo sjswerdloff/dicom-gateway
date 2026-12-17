@@ -95,7 +95,7 @@ pub fn build_pinned_rustls_client_config(
     client_key: Option<&Path>,
     protocol_versions: &[&'static SupportedProtocolVersion],
 ) -> Result<ClientConfig> {
-    let provider = Arc::new(default_crypto_provider());
+    let provider = crypto_provider();
 
     let mut roots = RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
@@ -191,11 +191,16 @@ impl ServerCertVerifier for PinnedThenWebPkiVerifier {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn default_crypto_provider() -> CryptoProvider {
-    if let Some(p) = CryptoProvider::get_default() {
-        return (**p).clone();
+/// The crypto provider for every rustls config and verifier the gateway
+/// builds: the process default if one is installed, aws-lc-rs otherwise.
+///
+/// rustls 0.23.49 deprecated the builders that pick a provider implicitly,
+/// so callers pass this one explicitly.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    match CryptoProvider::get_default() {
+        Some(p) => p.clone(),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     }
-    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn cert_fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
