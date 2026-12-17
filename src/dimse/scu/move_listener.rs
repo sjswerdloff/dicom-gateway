@@ -722,6 +722,18 @@ mod tests {
         let port = listener.port();
         let ticket = listener.register();
 
+        // Calibrate this host's wake latency first: the worst overshoot of a 1 ms
+        // sleep. About 1 ms on an unclamped host; 25-80 ms for a QoS-clamped
+        // process (a launchd service, the macOS CI runner).
+        let overshoot = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                t.elapsed().saturating_sub(Duration::from_millis(1))
+            })
+            .max()
+            .unwrap_or_default();
+
         std::thread::scope(|scope| {
             let instances = drained(&ticket, scope);
             let started = Instant::now();
@@ -731,9 +743,17 @@ mod tests {
             let took = started.elapsed();
             crate::test_support::release_ok(assoc.release());
             ticket.finish();
-            // Generous: the whole handshake and C-STORE happen inside it on
-            // loopback, and the old loop could not beat 10 ms at all.
-            assert!(took < Duration::from_millis(5), "served after {took:?}");
+            // The handshake and C-STORE cross about four thread wakeups on
+            // loopback, each of which a clamped process pays `overshoot` for. So
+            // the bound is 5 ms plus four measured overshoots: on an unclamped
+            // host that stays well under what the old 10 ms accept poll cost, so
+            // reintroducing it fails here; on a clamped host the bound widens
+            // with the host and never fails a correct listener.
+            let bound = Duration::from_millis(5) + 4 * overshoot;
+            assert!(
+                took < bound,
+                "served after {took:?}, bound {bound:?} (wake overshoot {overshoot:?})"
+            );
         });
     }
 

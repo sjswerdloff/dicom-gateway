@@ -4020,25 +4020,43 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_is_timed_apart_from_the_server() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::Arc;
+
+        /// Sleeps and returns how long it really took, in µs. A QoS-clamped host
+        /// stretches short sleeps by tens of ms, so the assertions below compare
+        /// against what was actually slept, not the nominal 20 and 30 ms.
+        async fn timed_sleep(ms: u64) -> u64 {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            elapsed_us(started)
+        }
+
+        let slept_upload = Arc::new(AtomicU64::new(0));
+        let slept_server = Arc::new(AtomicU64::new(0));
         let perf = PerfRecorder::new();
         let meter = OpMeter::start();
         meter
             .backend(async {
                 let mut request = BackendRequest::current(RequestKind::Stow);
+                let upload_clock = slept_upload.clone();
                 let chunks = futures_util::stream::iter([
                     Ok::<Bytes, std::io::Error>(Bytes::from_static(b"12345")),
                     Ok(Bytes::from_static(b"678")),
                 ])
-                .then(|chunk| async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    chunk
+                .then(move |chunk| {
+                    let upload_clock = upload_clock.clone();
+                    async move {
+                        upload_clock.fetch_add(timed_sleep(20).await, Relaxed);
+                        chunk
+                    }
                 });
                 let mut body = std::pin::pin!(request.upload(chunks));
                 request
                     .uploading(async {
                         while body.next().await.is_some() {}
                         // The server thinking once it has the whole body.
-                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        slept_server.fetch_add(timed_sleep(30).await, Relaxed);
                     })
                     .await;
                 ok(&mut request);
@@ -4048,8 +4066,17 @@ mod tests {
 
         let op = &perf.report(0, 0, 0).ops[0];
         let dw = op.dicomweb.as_ref().unwrap();
-        assert!((40_000..70_000).contains(&dw.upload_us), "upload {}", dw.upload_us);
-        assert!((30_000..60_000).contains(&dw.server_us), "server {}", dw.server_us);
+        let (upload, server) = (slept_upload.load(Relaxed), slept_server.load(Relaxed));
+        assert!(
+            dw.upload_us.abs_diff(upload) <= SLACK_US,
+            "upload {} µs, slept {upload} µs",
+            dw.upload_us
+        );
+        assert!(
+            dw.server_us.abs_diff(server) <= SLACK_US,
+            "server {} µs, slept {server} µs",
+            dw.server_us
+        );
         assert_eq!(dw.bytes_out, 8);
         let row = &perf.op_requests(op.seq, 0).unwrap().rows[0];
         assert_eq!(row.bytes_out, 8);
