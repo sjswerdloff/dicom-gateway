@@ -209,10 +209,6 @@ pub async fn handle_connection(
     run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await
 }
 
-/// Record why an association from `peer_ip` was not established (plan 43):
-/// a refused token or AE title is the use of a restricted function, a
-/// refused TLS handshake a node authentication failure. Anything else is a
-/// protocol error, not a security event.
 /// Whether the peer sends at least one byte within `wait`. Peeks, so nothing is
 /// consumed. False when the peer closes first, stays silent, or the socket
 /// errors (#11). The socket's previous read timeout is restored.
@@ -268,6 +264,10 @@ mod first_byte_tests {
     }
 }
 
+/// Record why an association from `peer_ip` was not established (plan 43):
+/// a refused token or AE title is the use of a restricted function, a
+/// refused TLS handshake a node authentication failure. Anything else is a
+/// protocol error, not a security event.
 fn audit_refused(
     audit: Option<&AuditContext>,
     peer_ip: &str,
