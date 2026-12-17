@@ -4,7 +4,7 @@ The gateway can keep its own audit trail: a record of who stored, queried, retri
 
 The audit repository is independent of the backend: it works in archive mode and in gateway mode alike. It can be combined with sending every record to a remote Audit Record Repository (ARR); see [Forwarding](#forwarding).
 
-> _**[Screenshot needed]** — Admin UI, Audit log page: the search form, a result list with a C-STORE and a C-FIND, and the green "Chain verified" banner._
+_
 
 ---
 
