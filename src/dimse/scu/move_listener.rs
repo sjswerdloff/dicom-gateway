@@ -622,8 +622,8 @@ mod tests {
             assert!(nothing_more(&from_first), "the first move saw the second's instance");
             assert!(nothing_more(&from_second), "the second move saw the first's instance");
 
-            a.release().expect("release");
-            b.release().expect("release");
+            crate::test_support::release_ok(a.release());
+            crate::test_support::release_ok(b.release());
             first.finish();
             second.finish();
         });
@@ -644,7 +644,7 @@ mod tests {
             let (assoc, stored) = store_as_pacs(port, "1.2.3.9", None);
             stored.expect("stored without an originator id");
             assert_eq!(one(&instances).as_deref(), Ok("1.2.3.9"));
-            assoc.release().expect("release");
+            crate::test_support::release_ok(assoc.release());
             ticket.finish();
         });
         assert_eq!(ticket.unattributed(), 0);
@@ -696,12 +696,12 @@ mod tests {
                 let (second, stored) = store_as_pacs(port, "1.2.3.2", Some(id));
                 stored.expect("second");
                 second_tx.send(()).unwrap();
-                second.release().expect("second release");
+                crate::test_support::release_ok(second.release());
             });
             second_rx
                 .recv_timeout(Duration::from_secs(10))
                 .expect("the second association waited for the first to be released");
-            first.release().expect("first release");
+            crate::test_support::release_ok(first.release());
             ticket.finish();
 
             let mut received = vec![one(&instances).expect("one"), one(&instances).expect("two")];
@@ -722,6 +722,18 @@ mod tests {
         let port = listener.port();
         let ticket = listener.register();
 
+        // Calibrate this host's wake latency first: the worst overshoot of a 1 ms
+        // sleep. About 1 ms on an unclamped host; 25-80 ms for a QoS-clamped
+        // process (a launchd service, the macOS CI runner).
+        let overshoot = (0..5)
+            .map(|_| {
+                let t = Instant::now();
+                std::thread::sleep(Duration::from_millis(1));
+                t.elapsed().saturating_sub(Duration::from_millis(1))
+            })
+            .max()
+            .unwrap_or_default();
+
         std::thread::scope(|scope| {
             let instances = drained(&ticket, scope);
             let started = Instant::now();
@@ -729,11 +741,19 @@ mod tests {
             stored.expect("stored");
             one(&instances).expect("the instance arrived");
             let took = started.elapsed();
-            assoc.release().expect("release");
+            crate::test_support::release_ok(assoc.release());
             ticket.finish();
-            // Generous: the whole handshake and C-STORE happen inside it on
-            // loopback, and the old loop could not beat 10 ms at all.
-            assert!(took < Duration::from_millis(5), "served after {took:?}");
+            // The handshake and C-STORE cross about four thread wakeups on
+            // loopback, each of which a clamped process pays `overshoot` for. So
+            // the bound is 5 ms plus four measured overshoots: on an unclamped
+            // host that stays well under what the old 10 ms accept poll cost, so
+            // reintroducing it fails here; on a clamped host the bound widens
+            // with the host and never fails a correct listener.
+            let bound = Duration::from_millis(5) + 4 * overshoot;
+            assert!(
+                took < bound,
+                "served after {took:?}, bound {bound:?} (wake overshoot {overshoot:?})"
+            );
         });
     }
 
@@ -746,6 +766,6 @@ mod tests {
         let assoc = establish_association_cstore(&pacs_cfg(listener.port()), &pairs, None)
             .expect("association");
         assert_eq!(assoc.acceptor_max_pdu_length(), 131_072);
-        assoc.release().expect("release");
+        crate::test_support::release_ok(assoc.release());
     }
 }

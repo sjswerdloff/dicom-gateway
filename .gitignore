@@ -22,6 +22,7 @@ dicom-gateway.log
 dicom-archive/
 tmp/
 .licenseheader.txt
+code-graph.db/
 
 .claude/
 
