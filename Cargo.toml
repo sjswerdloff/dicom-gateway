@@ -133,7 +133,7 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 # eframe::egui; this entry only turns the feature on.
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 # Opens log files / folders in the desktop's default handler.
-opener = "0.8"
+opener = "0.9"
 # Folder picker in the tray's New-instance wizard (plan 47). The default
 # features use the XDG desktop portal on Linux, not GTK, so the tray still
 # needs no GTK libraries; Windows uses the native dialog.
