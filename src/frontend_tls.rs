@@ -122,7 +122,9 @@ pub fn build_server_tls(
         .context("Cannot parse TLS private key")?
         .ok_or_else(|| anyhow!("No private key found in {}", key_path.display()))?;
 
-    let builder = rustls::ServerConfig::builder_with_protocol_versions(protocol_versions);
+    let builder = rustls::ServerConfig::builder_with_provider(crate::backend::tls::crypto_provider())
+        .with_protocol_versions(protocol_versions)
+        .context("Unsupported rustls protocol version selection")?;
     let builder = match client_auth {
         FrontendClientAuthMode::Off => builder.with_no_client_auth(),
         mode => {
@@ -132,7 +134,10 @@ pub fn build_server_tls(
                 )
             })?;
             let roots = load_client_ca(ca_path)?;
-            let mut verifier_builder = WebPkiClientVerifier::builder(Arc::new(roots));
+            let mut verifier_builder = WebPkiClientVerifier::builder_with_provider(
+                Arc::new(roots),
+                crate::backend::tls::crypto_provider(),
+            );
             if let Some(crl_path) = crl_path {
                 verifier_builder = verifier_builder
                     .with_crls(load_crls(crl_path)?)
@@ -415,11 +420,11 @@ mod tests {
     }
 
     fn client_config(client_cert: Option<(&Path, &Path)>) -> rustls::ClientConfig {
-        let builder = rustls::ClientConfig::builder_with_protocol_versions(&[
-            &rustls::version::TLS13,
-        ])
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoServerVerify));
+        let builder = rustls::ClientConfig::builder_with_provider(crate::backend::tls::crypto_provider())
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoServerVerify));
         match client_cert {
             Some((cert_path, key_path)) => {
                 let pem = std::fs::read(cert_path).unwrap();

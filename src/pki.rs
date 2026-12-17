@@ -825,7 +825,7 @@ mod tests {
     fn verify(ca: &GatewayCa, cert_pem: &str, crl: Option<&str>) -> Result<(), rustls::Error> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der_of(ca.cert_pem())).unwrap();
-        let mut builder = WebPkiClientVerifier::builder(Arc::new(roots));
+        let mut builder = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), crate::backend::tls::crypto_provider());
         if let Some(crl) = crl {
             let crls: Vec<CertificateRevocationListDer<'static>> = rustls_pemfile::crls(&mut crl.as_bytes())
                 .collect::<Result<_, _>>()
@@ -1013,7 +1013,12 @@ mod tests {
 
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der_of(ca.cert_pem())).unwrap();
-        let verifier = rustls::client::WebPkiServerVerifier::builder(Arc::new(roots)).build().unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            crate::backend::tls::crypto_provider(),
+        )
+        .build()
+        .unwrap();
         use rustls::client::danger::ServerCertVerifier;
         verifier
             .verify_server_cert(
