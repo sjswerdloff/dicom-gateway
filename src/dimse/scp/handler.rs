@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -124,6 +125,16 @@ pub async fn handle_connection(
         backend.label(),
     );
 
+    // dicom-ul's TLS sniff (`accept_tls`) loops forever, at a full core, when a
+    // plain connection ends before a whole PDU, and the process then ignores
+    // SIGTERM (#11). Hand it only a connection that has sent something: one that
+    // closes or stays silent past the idle timeout is dropped here.
+    let wait = config.frontend.scp.idle_timeout().unwrap_or(Duration::from_secs(300));
+    if !tokio::task::block_in_place(|| sends_first_byte(&socket, wait)) {
+        info!(peer = %peer, "Connection closed or silent before sending anything; dropped");
+        return Ok(());
+    }
+
     // Only the archive backend validates the presented JWT. In gateway mode the
     // token belongs to the backend target, so the association is accepted here
     // and the token relayed onward from what the access check recorded.
@@ -202,6 +213,61 @@ pub async fn handle_connection(
 /// a refused token or AE title is the use of a restricted function, a
 /// refused TLS handshake a node authentication failure. Anything else is a
 /// protocol error, not a security event.
+/// Whether the peer sends at least one byte within `wait`. Peeks, so nothing is
+/// consumed. False when the peer closes first, stays silent, or the socket
+/// errors (#11). The socket's previous read timeout is restored.
+fn sends_first_byte(socket: &TcpStream, wait: Duration) -> bool {
+    let previous = socket.read_timeout().ok().flatten();
+    if socket.set_read_timeout(Some(wait)).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let sent = matches!(socket.peek(&mut byte), Ok(n) if n > 0);
+    let _ = socket.set_read_timeout(previous);
+    sent
+}
+
+#[cfg(test)]
+mod first_byte_tests {
+    use super::sends_first_byte;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_peer_that_closes_without_sending_is_refused() {
+        let (client, server) = pair();
+        drop(client);
+        assert!(!sends_first_byte(&server, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_peer_that_sends_is_handed_on_and_nothing_is_consumed() {
+        let (mut client, server) = pair();
+        client.write_all(&[0x01, 0x00]).unwrap();
+        assert!(sends_first_byte(&server, Duration::from_secs(5)));
+        let mut buf = [0u8; 2];
+        assert_eq!(server.peek(&mut buf).unwrap(), 2, "the peek must not consume the PDU's first bytes");
+    }
+
+    #[test]
+    fn a_silent_peer_is_refused_after_the_wait_and_the_timeout_is_restored() {
+        let (_client, server) = pair();
+        server.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+        let started = Instant::now();
+        assert!(!sends_first_byte(&server, Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(7)));
+    }
+}
+
 fn audit_refused(
     audit: Option<&AuditContext>,
     peer_ip: &str,
