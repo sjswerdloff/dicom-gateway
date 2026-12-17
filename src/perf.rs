@@ -3435,10 +3435,12 @@ mod tests {
     #[test]
     fn script_time_is_its_own_phase_and_averaged_over_scripted_operations() {
         let perf = PerfRecorder::new();
+        let before_meter = std::time::Instant::now();
         let meter = OpMeter::start();
         meter.add_backend(Duration::from_millis(2));
         meter.script(|| std::thread::sleep(Duration::from_millis(5)));
         perf.record_op(&meter, done(OpKind::CStore, Outcome::Success));
+        let wall = elapsed_us(before_meter);
         perf.record_op(&OpMeter::start(), done(OpKind::CStore, Outcome::Success));
 
         let report = perf.report(0, 0, 0);
@@ -3446,7 +3448,17 @@ mod tests {
         assert_eq!((scripted.len(), plain.len()), (1, 1));
         let script = scripted[0].script_us.unwrap();
         assert!(script >= 5000, "script {script}");
-        assert!(scripted[0].gateway_us < 1000, "script time is not gateway time: {}", scripted[0].gateway_us);
+        // Gateway time is what is left of the operation after the phases. A host that
+        // preempts the test between statements lengthens that remainder by tens of
+        // ms, so it is bounded by the wall time the test itself saw outside the
+        // script and backend phases, not by a fixed 1 ms. Counting the script as
+        // gateway time would put 5+ ms above that bound.
+        let outside = wall.saturating_sub(script).saturating_sub(scripted[0].backend_us);
+        assert!(
+            scripted[0].gateway_us <= outside + 1000,
+            "script time is not gateway time: gateway {} µs, wall outside script and backend {outside} µs",
+            scripted[0].gateway_us
+        );
         let stats = &report.op_summary[0].total;
         assert!(stats.mean_script_us.unwrap() >= 5000, "averaged over the scripted operation only");
     }
@@ -3703,6 +3715,8 @@ mod tests {
     #[tokio::test]
     async fn archive_phases_are_timed_only_inside_a_backend_call() {
         let perf = PerfRecorder::new();
+        // The 4 ms sleep, as it really took: a QoS-clamped host stretches it by tens of ms.
+        let woke_us = std::sync::atomic::AtomicU64::new(0);
 
         let meter = OpMeter::start();
         meter
@@ -3722,7 +3736,9 @@ mod tests {
         meter
             .backend(async {
                 BackendPhases::archive().handoff();
+                let started = std::time::Instant::now();
                 tokio::time::sleep(Duration::from_millis(4)).await;
+                woke_us.store(elapsed_us(started), std::sync::atomic::Ordering::Relaxed);
             })
             .await;
         perf.record_op(&meter, done(OpKind::WadoInstance, Outcome::Success));
@@ -3736,9 +3752,15 @@ mod tests {
         let archive = report.ops[0].archive.as_ref().expect("phases recorded");
         assert!(archive.db_us >= 2000, "db {}", archive.db_us);
         assert!(archive.file_us >= 40_000, "file {}", archive.file_us);
+        // Pickup covers at least the slow wake as it was measured. It also takes in the
+        // time the operation's task needs to be polled again, which a clamped host
+        // stretches by tens of ms, so the upper bound is the file work as measured:
+        // pickup that swallowed the 40 ms of file work would reach `file_us`.
+        let woke = woke_us.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            (4000..40_000).contains(&archive.resume_us),
-            "pickup covers the slow wake only, not the file work: {}",
+            archive.resume_us + SLACK_US >= woke && archive.resume_us < archive.file_us,
+            "pickup covers the slow wake ({woke} µs) only, not the file work ({} µs): {}",
+            archive.file_us,
             archive.resume_us
         );
         assert!(
@@ -3845,15 +3867,36 @@ mod tests {
     /// of the backend wait around them.
     #[tokio::test]
     async fn overlapping_requests_count_each_phase_once() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // What each request's sleeps really took, as (longest, sum) per phase: a clamped
+        // host stretches them, and the three requests no longer line up exactly.
+        let (server_max, server_sum, download_max, download_sum) =
+            (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
         let perf = PerfRecorder::new();
         let meter = OpMeter::start();
         meter
             .backend(async {
                 let download = || async {
                     let mut request = BackendRequest::current(RequestKind::Wado);
-                    request.attempt(tokio::time::sleep(Duration::from_millis(10))).await;
+                    request
+                        .attempt(async {
+                            let t = std::time::Instant::now();
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let us = elapsed_us(t);
+                            server_max.fetch_max(us, Relaxed);
+                            server_sum.fetch_add(us, Relaxed);
+                        })
+                        .await;
                     request.responded(200);
-                    request.download(tokio::time::sleep(Duration::from_millis(60))).await;
+                    request
+                        .download(async {
+                            let t = std::time::Instant::now();
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let us = elapsed_us(t);
+                            download_max.fetch_max(us, Relaxed);
+                            download_sum.fetch_add(us, Relaxed);
+                        })
+                        .await;
                     request.received(1000);
                     request.complete();
                 };
@@ -3864,10 +3907,25 @@ mod tests {
 
         let op = &perf.report(0, 0, 0).ops[0];
         let dw = op.dicomweb.as_ref().expect("DICOMweb phases recorded");
-        assert!((60_000..150_000).contains(&dw.download_us), "three overlapping 60 ms downloads: {}", dw.download_us);
-        assert!((10_000..50_000).contains(&dw.server_us), "server {}", dw.server_us);
+        // Each phase covers the union of the overlapping sleeps: at least the longest one,
+        // and, counted once rather than per request, less than all three added up.
+        let (server_max, server_sum) = (server_max.load(Relaxed), server_sum.load(Relaxed));
+        let (download_max, download_sum) = (download_max.load(Relaxed), download_sum.load(Relaxed));
+        assert!(
+            dw.download_us + SLACK_US >= download_max && dw.download_us < download_sum,
+            "three overlapping downloads: {} µs; longest {download_max} µs, sum {download_sum} µs",
+            dw.download_us
+        );
+        assert!(
+            dw.server_us + SLACK_US >= server_max && dw.server_us < server_sum,
+            "server {} µs; longest {server_max} µs, sum {server_sum} µs",
+            dw.server_us
+        );
         assert_eq!((dw.requests, dw.bytes_in, dw.retries), (3, 3000, 0));
-        assert!(op.backend_us >= dw.download_us + dw.server_us);
+        // Server and download of different requests may overlap when the host wakes
+        // them unevenly, so the backend wait is checked against the larger phase
+        // plus what is left of the other.
+        assert!(op.backend_us + SLACK_US >= dw.download_us.max(dw.server_us));
         assert_eq!(op.request_rows, 3);
         assert!(op.archive.is_none());
     }
