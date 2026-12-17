@@ -96,24 +96,7 @@ pub fn build_pinned_rustls_client_config(
     protocol_versions: &[&'static SupportedProtocolVersion],
 ) -> Result<ClientConfig> {
     let provider = Arc::new(default_crypto_provider());
-
-    let mut roots = RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
-    }
-
-    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .context("Failed to build webpki verifier")?;
-
-    let mut pinned = HashSet::new();
-    for ca_path in ca_certs {
-        for cert in load_cert_chain(ca_path)? {
-            pinned.insert(cert_fingerprint(&cert));
-        }
-    }
-
-    let verifier = Arc::new(PinnedThenWebPkiVerifier { pinned, inner });
+    let verifier = build_verifier(ca_certs, provider.clone())?;
 
     let builder = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(protocol_versions)
@@ -137,6 +120,35 @@ pub fn build_pinned_rustls_client_config(
 
 // ── Pinning verifier ──────────────────────────────────────────────────────────
 
+/// Every certificate in `ca_certs` becomes a trust anchor beside the OS roots, so a
+/// server's chain must be signed up to one of them and must name the server (#13).
+/// A root and an intermediate both work as an anchor. A self-signed leaf is also
+/// remembered by fingerprint, matched only as the server's end-entity certificate.
+fn build_verifier(
+    ca_certs: &[&Path],
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<PinnedThenWebPkiVerifier>> {
+    let mut roots = RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+
+    let mut pinned = HashSet::new();
+    for ca_path in ca_certs {
+        for cert in load_cert_chain(ca_path)? {
+            pinned.insert(cert_fingerprint(&cert));
+            // A certificate webpki cannot use as an anchor stays pinned only as an
+            // exact end-entity; anything signed by it is then refused (fail closed).
+            let _ = roots.add(cert);
+        }
+    }
+
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+        .build()
+        .context("Failed to build webpki verifier")?;
+    Ok(Arc::new(PinnedThenWebPkiVerifier { pinned, inner }))
+}
+
 #[derive(Debug)]
 struct PinnedThenWebPkiVerifier {
     pinned: HashSet<[u8; 32]>,
@@ -152,15 +164,11 @@ impl ServerCertVerifier for PinnedThenWebPkiVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        // Pin match on any cert in the chain → accept. Covers "trusted leaf"
-        // (self-signed dev server) and "trusted intermediate/root" (server
-        // rotates leaves under a custom CA the OS doesn't trust).
-        if !self.pinned.is_empty() {
-            for cert in std::iter::once(end_entity).chain(intermediates.iter()) {
-                if self.pinned.contains(&cert_fingerprint(cert)) {
-                    return Ok(ServerCertVerified::assertion());
-                }
-            }
+        // Only the server's own certificate may match a pin: the handshake signature
+        // proves the server holds its key. A pinned CA certificate is public, so a match
+        // among `intermediates` proves nothing (#13); CAs are trust anchors in `inner`.
+        if self.pinned.contains(&cert_fingerprint(end_entity)) {
+            return Ok(ServerCertVerified::assertion());
         }
         self.inner
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
@@ -218,3 +226,140 @@ fn load_private_key(path: &Path) -> Result<PrivateKeyDer<'static>> {
         .context("No private key found in PEM file")
 }
 
+#[cfg(test)]
+mod pin_tests {
+    //! #13: a pinned CA is a trust anchor, never a fingerprint to find somewhere in the chain.
+    use super::*;
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+    use std::io::Write;
+
+    struct Pki {
+        root: CertificateDer<'static>,
+        intermediate: CertificateDer<'static>,
+        leaf: CertificateDer<'static>,
+    }
+
+    fn ca_params(cn: &str) -> CertificateParams {
+        let mut p = CertificateParams::new(Vec::<String>::new()).expect("params");
+        p.distinguished_name.push(DnType::CommonName, cn);
+        p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        p
+    }
+
+    /// Root -> intermediate -> leaf for `localhost`, as step-ca issues them.
+    fn pki() -> Pki {
+        let root_key = KeyPair::generate().expect("key");
+        let root_params = ca_params("Test Root");
+        let root = root_params.self_signed(&root_key).expect("root");
+        let root_issuer = Issuer::new(root_params, root_key);
+
+        let int_key = KeyPair::generate().expect("key");
+        let int_params = ca_params("Test Intermediate");
+        let intermediate = int_params
+            .signed_by(&int_key, &root_issuer)
+            .expect("intermediate");
+        let int_issuer = Issuer::new(int_params, int_key);
+
+        let leaf_key = KeyPair::generate().expect("key");
+        let leaf_params = CertificateParams::new(vec!["localhost".to_string()]).expect("params");
+        let leaf = leaf_params.signed_by(&leaf_key, &int_issuer).expect("leaf");
+        Pki {
+            root: root.der().clone(),
+            intermediate: intermediate.der().clone(),
+            leaf: leaf.der().clone(),
+        }
+    }
+
+    fn self_signed(name: &str) -> CertificateDer<'static> {
+        let key = KeyPair::generate().expect("key");
+        let params = CertificateParams::new(vec![name.to_string()]).expect("params");
+        params.self_signed(&key).expect("cert").der().clone()
+    }
+
+    fn pem_file(certs: &[&CertificateDer<'_>]) -> tempfile::NamedTempFile {
+        let mut f = tempfile::NamedTempFile::new().expect("temp file");
+        use base64::Engine as _;
+        for c in certs {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(c.as_ref());
+            writeln!(f, "-----BEGIN CERTIFICATE-----").expect("write");
+            for line in b64.as_bytes().chunks(64) {
+                f.write_all(line).expect("write");
+                writeln!(f).expect("write");
+            }
+            writeln!(f, "-----END CERTIFICATE-----").expect("write");
+        }
+        f
+    }
+
+    fn verify(
+        pinned: &[&CertificateDer<'_>],
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &str,
+    ) -> bool {
+        let file = pem_file(pinned);
+        let verifier =
+            build_verifier(&[file.path()], Arc::new(default_crypto_provider())).expect("verifier");
+        let server = ServerName::try_from(name.to_string()).expect("name");
+        verifier
+            .verify_server_cert(end_entity, intermediates, &server, &[], UnixTime::now())
+            .is_ok()
+    }
+
+    #[test]
+    fn a_server_chained_to_a_pinned_root_is_trusted() {
+        let p = pki();
+        assert!(verify(
+            &[&p.root],
+            &p.leaf,
+            std::slice::from_ref(&p.intermediate),
+            "localhost"
+        ));
+    }
+
+    #[test]
+    fn a_server_chained_to_a_pinned_intermediate_is_trusted() {
+        let p = pki();
+        assert!(verify(
+            &[&p.intermediate],
+            &p.leaf,
+            std::slice::from_ref(&p.intermediate),
+            "localhost"
+        ));
+    }
+
+    #[test]
+    fn a_self_signed_impostor_carrying_the_pinned_ca_is_refused() {
+        let p = pki();
+        let rogue = self_signed("evil.example");
+        assert!(!verify(
+            &[&p.intermediate],
+            &rogue,
+            std::slice::from_ref(&p.intermediate),
+            "localhost"
+        ));
+        assert!(!verify(
+            &[&p.root],
+            &rogue,
+            &[p.intermediate.clone(), p.root.clone()],
+            "localhost"
+        ));
+    }
+
+    #[test]
+    fn a_trusted_chain_for_another_name_is_refused() {
+        let p = pki();
+        assert!(!verify(
+            &[&p.root],
+            &p.leaf,
+            std::slice::from_ref(&p.intermediate),
+            "pacs.example.org"
+        ));
+    }
+
+    #[test]
+    fn a_pinned_self_signed_leaf_is_trusted_as_the_server_certificate() {
+        let leaf = self_signed("devserver.local");
+        assert!(verify(&[&leaf], &leaf, &[], "devserver.local"));
+    }
+}
