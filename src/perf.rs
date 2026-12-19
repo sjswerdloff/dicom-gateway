@@ -1147,23 +1147,6 @@ impl UploadState {
     }
 }
 
-/// The query string as a row shows it: values of parameters outside the
-/// frontend request log's allow-list are left out, so a patient's name in a
-/// QIDO-RS query shows as the parameter name only.
-fn redacted_query(query: &[(String, String)]) -> String {
-    query
-        .iter()
-        .map(|(name, value)| {
-            if crate::dicomweb::server::request_log::query_value_shown(name) {
-                format!("{name}={value}")
-            } else {
-                name.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn truncated(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut end = max;
@@ -1268,7 +1251,7 @@ impl BackendRequest {
         let mut path = if path.is_empty() { "/".to_string() } else { path.to_string() };
         if !query.is_empty() {
             path.push('?');
-            path.push_str(&redacted_query(query));
+            path.push_str(&crate::redact::query_pairs(query));
         }
         p.row.method = method;
         p.row.path = truncated(path, MAX_PATH);
@@ -4020,16 +4003,6 @@ mod tests {
         let row = &perf.op_requests(op.seq, 0).unwrap().rows[0];
         assert_eq!(row.bytes_out, 8);
         assert!(row.uploaded_us.unwrap() < row.headers_us.unwrap());
-    }
-
-    #[test]
-    fn query_values_are_redacted() {
-        let query = [
-            ("00100010".to_string(), "Doe^John".to_string()),
-            ("limit".to_string(), "10".to_string()),
-            ("includefield".to_string(), "00081030".to_string()),
-        ];
-        assert_eq!(redacted_query(&query), "00100010&limit=10&includefield=00081030");
     }
 
     #[test]

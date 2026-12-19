@@ -186,22 +186,23 @@ impl FhirPushClient {
             "{}/Patient?identifier=urn:dicom:patient-id|{}",
             self.base_url(), patient_id
         );
-        debug!(url = %url, "FHIR push: GET Patient (search by identifier)");
+        debug!("FHIR push: GET Patient (search by identifier)");
         let mut req = self.http.get(&url);
         if let Some(h) = Self::auth_header(token) { req = req.header(h.0, h.1); }
 
-        let resp = req.send().await.context("GET Patient failed")?;
+        // Without the URL, which carries the Patient ID: the error is logged.
+        let resp = req.send().await.map_err(reqwest::Error::without_url).context("GET Patient failed")?;
         if !resp.status().is_success() {
             return Err(anyhow!("GET Patient returned {}", resp.status()));
         }
 
-        let bundle: Value = resp.json().await.context("Patient search response not JSON")?;
+        let bundle: Value = resp.json().await.map_err(reqwest::Error::without_url).context("Patient search response not JSON")?;
         if bundle["total"].as_u64().unwrap_or(0) > 0 {
             let id = bundle["entry"][0]["resource"]["id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Patient entry missing id"))?
                 .to_string();
-            debug!(patient_server_id = %id, "FHIR push: Patient already exists, reusing id");
+            debug!("FHIR push: Patient already exists, reusing id");
             return Ok(id);
         }
 
@@ -223,7 +224,7 @@ impl FhirPushClient {
             .as_str()
             .ok_or_else(|| anyhow!("POST Patient response missing id"))?
             .to_string();
-        info!(patient_server_id = %id, "Patient created on FHIR server");
+        info!("Patient created on FHIR server");
         Ok(id)
     }
 
@@ -440,7 +441,7 @@ async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) 
         Ok(id) => id,
         Err(e) => {
             let fallback = patient_fhir_id(patient.id.as_str().into());
-            warn!(study_uid, err = ?e, fallback_id = %fallback, "FHIR backend push: ensure_patient failed, using local id");
+            warn!(study_uid, err = ?e, "FHIR backend push: ensure_patient failed, using local id");
             fallback
         }
     };

@@ -567,7 +567,6 @@ fn process_event(
     debug!(
         count = subs.len(),
         study_uid = %event.study_uid,
-        patient_id = %patient_id_str,
         "Subscription delivery: evaluating subscriptions"
     );
     let mut deliveries = Vec::new();
@@ -586,7 +585,6 @@ fn process_event(
         if !matches_criteria(&sub.criteria, &event.study_uid, &patient_id_str, &raw_patient_id) {
             debug!(
                 sub_id = %sub.id,
-                criteria = %sub.criteria,
                 "Subscription delivery: criteria did not match"
             );
             continue;

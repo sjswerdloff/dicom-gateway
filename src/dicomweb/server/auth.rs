@@ -133,7 +133,7 @@ pub async fn require_auth(
     // Identity binding (plan 31): a client certificate has to name the AE
     // title the token was issued for.
     if let Err(reason) = auth::certificate_matches_token(Some(auth_cfg), Some(&subject), certificate_cn.as_deref()) {
-        warn!(path = %request.uri().path(), reason = %reason, "DICOMweb request refused");
+        warn!(path = %crate::redact::path(request.uri().path()), reason = %reason, "DICOMweb request refused");
         alert_refused(&state, &request, AlertKind::NodeAuthentication, certificate_cn, &reason.to_string());
         return StatusCode::FORBIDDEN.into_response();
     }

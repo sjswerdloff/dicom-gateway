@@ -103,7 +103,7 @@ The runtime is built with `Runtime::new()`, so the blocking pool is the tokio de
 - One adapter (`tui::wire`) turns the state into a `Snapshot`. The TUI, `attach`, the tray and the admin UI all read that same shape (see [ADR-09](09_architecture_decisions.md#adr-09-one-snapshot-many-views)).
 - **Performance:** each operation carries an `OpMeter` with receive / backend-wait / deliver phases (plus script time for pipelines), backend request rows (connect, TLS, TTFB, transfer) and outbound association timings. `[performance] exclude` omits noisy kinds (default: `changes`). Archive-browser traffic is deliberately not recorded. See the [manual — Performance tab](../../doc/manual/07_performance_tab.md).
 - `TCP_NODELAY` is set on DIMSE, DICOMweb and archive-browser sockets. Without it, Nagle's algorithm and delayed ACKs cost about 40 ms per response.
-- No patient-identifying values are logged: only DICOM tags, UIDs, AE titles and counts.
+- No patient-identifying values are logged: only DICOM tags, UIDs, AE titles and counts. `src/redact.rs` enforces this for URLs, query strings and matching keys: parameter names are shown, values only for a fixed list (UIDs, modality, paging). Anything that logs a request must go through it.
 
 ## 8.10 Error handling
 

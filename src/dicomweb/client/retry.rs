@@ -23,6 +23,7 @@ use reqwest::{header::{HeaderMap, RETRY_AFTER}, RequestBuilder, Response, Status
 use tracing::{debug, info, warn};
 
 use crate::perf::BackendRequest;
+use crate::redact;
 
 /// Retries after the first attempt. Against a server asking for one second —
 /// as this gateway's own frontend does when it sheds — a request gives up
@@ -58,18 +59,18 @@ pub(super) async fn send_retrying(req: RequestBuilder, request: &mut BackendRequ
         match retry_pause(resp.status(), resp.headers(), retries) {
             None => {
                 if retries > 0 {
-                    info!(retries, status = %resp.status(), url = %resp.url(), "DICOMweb request answered after retrying");
+                    info!(retries, status = %resp.status(), url = %redact::url(resp.url()), "DICOMweb request answered after retrying");
                 }
                 return Ok(resp);
             }
             Some(_) if retries == MAX_RETRIES => {
-                warn!(retries, status = %resp.status(), url = %resp.url(), "DICOMweb server still busy, giving up");
+                warn!(retries, status = %resp.status(), url = %redact::url(resp.url()), "DICOMweb server still busy, giving up");
                 return Ok(resp);
             }
             Some(pause) => {
                 retries += 1;
                 debug!(retry = retries, pause_ms = pause.as_millis() as u64, status = %resp.status(),
-                       url = %resp.url(), "DICOMweb server busy, retrying");
+                       url = %redact::url(resp.url()), "DICOMweb server busy, retrying");
                 drop(resp);
                 request.retry_pause(tokio::time::sleep(pause)).await;
             }
@@ -121,12 +122,12 @@ pub(super) async fn post_retrying(
             }
             (Ok(resp), None) => {
                 if retries > 0 {
-                    info!(retries, status = %resp.status(), url = %resp.url(), "STOW-RS answered after retrying");
+                    info!(retries, status = %resp.status(), url = %redact::url(resp.url()), "STOW-RS answered after retrying");
                 }
                 return Ok(resp);
             }
             (Ok(resp), Some(_)) if retries == MAX_RETRIES => {
-                warn!(retries, status = %resp.status(), url = %resp.url(), "DICOMweb server still busy, giving up");
+                warn!(retries, status = %resp.status(), url = %redact::url(resp.url()), "DICOMweb server still busy, giving up");
                 return Ok(resp);
             }
             (sent, Some(pause)) => {

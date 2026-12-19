@@ -1,6 +1,7 @@
 # Plan 50 — Monitoring through OpenTelemetry
 
-> *Status: written 2026-12-19, nothing implemented. Open questions at the end.*
+> *Status: written 2026-12-19. Part A implemented 2026-12-19, unit-tested, not
+> tried on a live instance. Parts B–D open, see the questions at the end.*
 
 ## Problem
 
@@ -101,8 +102,8 @@ change with an update.
 
 ## Part A — Search values out of the log
 
-Arc42 §8.9 says that no patient-identifying values are logged. That is not true
-today. A search by `PatientName` or `PatientID` is written out here:
+Arc42 §8.9 says that no patient-identifying values are logged. Before this part
+that was not true. A search by `PatientName` or `PatientID` was written out here:
 
 | Place | Level | What |
 |---|---|---|
@@ -114,22 +115,27 @@ today. A search by `PatientName` or `PatientID` is written out here:
 | `TraceLayer::new_for_http()`, DICOMweb and admin server | debug | URI in the request span |
 | `dimse/scp/cfind.rs` | debug | identifier values |
 | `fhir/backend_push.rs` | debug | search URLs with the patient identifier |
+| `dicomweb/client/mod.rs` `request_failed`, `check_status` | error | the backend URL inside the error message, which **also went to the client** |
+| `fhir/backend_push.rs`, failed patient lookup | warn | the URL in the error, and the fallback ID derived from the Patient ID |
+| `fhir/subscription.rs` | debug | patient ID and subscription criteria |
+| `dicomweb/server/auth.rs`, refused request | warn | the ID in `/fhir/Patient/{id}` |
 
-Steps:
+The last four were found during implementation.
 
-1. Reuse the rule the Performance and Associations tabs already follow:
-   `request_log::query_value_shown` and `perf::redacted_query`. Move both to a
-   small shared module, with a variant for a raw query string and one for
-   `(Tag, String)` filters.
-2. Apply it at every place above. Names stay visible, values only when allowed.
-   Give `TraceLayer` a `make_span_with` that records method and path only.
-   The debug-level places are included: an operator who turns on debug logging
-   to chase a fault should not thereby collect patient names.
-3. Check what `reqwest` and `hyper` log themselves when the global level is
-   `debug`, and cap those targets if URLs appear.
-4. Test: run a study search with a marker name through DICOMweb→DICOMweb and
-   DICOMweb→DIMSE with a capturing subscriber at `debug`; the marker must not
-   appear.
+What was done:
+
+- `src/redact.rs` holds the one list of parameters whose values may be shown.
+  The Performance and Associations tabs use it too. Names stay visible, also at
+  debug level.
+- Every place above goes through it. `TraceLayer` opens its span with
+  `redact::request_span`.
+- `reqwest` and `hyper` need no cap: reading their source, the debug output
+  names hosts, not URLs. The one exception in `hyper-util` is for a request URI
+  that is not absolute, which `reqwest` does not produce.
+- Three tests in `dicomweb/server/tests.rs` search for a marker name at every
+  level with a debug log captured: against a backend that answers, one that is
+  busy and one that cannot be reached. The DIMSE and FHIR places have no such
+  test.
 
 Log files written before the update still contain such values until
 `retain_days` removes them. The release notes should say so.
@@ -314,7 +320,7 @@ same without any change to the gateway. That is the preferred way.
 |---|---|
 | Manual 03, 06 | `[otel]` reference; what is exported, example alerts (failure rate, failed FHIR pushes, refused associations, certificate expiry) |
 | Manual 07 | Switching an operation off also stops its export |
-| Arc42 §8.9, §9 | Telemetry path; new ADR for decisions 1–4; correct the statement on patient data if part A is not done first |
+| Arc42 §8.9, §9 | Telemetry path; new ADR for decisions 1–4 |
 | STRIDE | New outbound connection carrying operational metadata; `headers` as a secret |
 
 ## Not included

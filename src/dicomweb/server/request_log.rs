@@ -36,6 +36,7 @@ use axum::{
 use bytes::Bytes;
 use http_body::{Body as _, Frame, SizeHint};
 
+use crate::redact::query_value_shown;
 use crate::tui::{
     http_requests::{HttpRequestEnd, NewHttpRequest},
     GatewayState,
@@ -76,26 +77,6 @@ const RESPONSE_HEADERS: &[&str] = &[
     "warning",
     "www-authenticate",
 ];
-
-/// Query parameters whose values are shown. Anything else can be a patient's
-/// name, ID or birth date; its name is listed, its value not.
-const QUERY_VALUES: &[&str] = &[
-    // QIDO-RS and WADO-RS
-    "limit", "offset", "includefield", "fuzzymatching", "accept", "charset",
-    "Modality", "00080060", "ModalitiesInStudy", "00080061",
-    "StudyInstanceUID", "0020000D", "SeriesInstanceUID", "0020000E",
-    "SOPInstanceUID", "00080018", "SOPClassUID", "00080016",
-    // changes feed
-    "since", "level",
-    // FHIR
-    "_include", "_count", "_format", "_summary", "modality", "study",
-];
-
-/// Whether a query parameter's value may be shown. Also used for the
-/// DICOMweb backend's requests in the Performance tab.
-pub(crate) fn query_value_shown(name: &str) -> bool {
-    QUERY_VALUES.iter().any(|allowed| allowed.eq_ignore_ascii_case(name))
-}
 
 /// Longest header value kept; `Accept` lists and user agents can run long.
 const MAX_VALUE: usize = 1024;

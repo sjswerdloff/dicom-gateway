@@ -29,6 +29,7 @@ mod perf;
 mod pipeline;
 mod render;
 mod push;
+mod redact;
 mod tui;
 mod observe;
 mod service_ctl;
