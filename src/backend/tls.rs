@@ -70,6 +70,19 @@ pub fn reqwest_builder(paths: OutboundTlsPaths<'_>) -> Result<reqwest::ClientBui
     reqwest_builder_multi_pin(&ca_certs, paths.client_cert, paths.client_key)
 }
 
+/// [`reqwest_builder`] for a blocking client, trusting `ca_cert`. Build and
+/// drop the client outside any Tokio runtime.
+pub fn blocking_reqwest_builder(ca_cert: Option<&Path>) -> Result<reqwest::blocking::ClientBuilder> {
+    let ca_certs: Vec<&Path> = ca_cert.into_iter().collect();
+    let tls_config = build_pinned_rustls_client_config(
+        &ca_certs,
+        None,
+        None,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+    )?;
+    Ok(reqwest::blocking::ClientBuilder::new().use_preconfigured_tls(tls_config))
+}
+
 fn reqwest_builder_multi_pin(
     ca_certs: &[&Path],
     client_cert: Option<&Path>,

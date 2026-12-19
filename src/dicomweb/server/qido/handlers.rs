@@ -35,6 +35,7 @@ use crate::{
     dicomweb::server::perf::meter_of,
     error::{GatewayError, Result},
     perf::OpMeter,
+    redact,
     AppState,
 };
 use super::params::{
@@ -143,7 +144,7 @@ pub async fn search_studies(
     Query(params): Query<StudyQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    info!(params = ?params, "QIDO-RS: search studies");
+    info!(query = ?redact::raw_query(raw.as_deref().unwrap_or_default()), "QIDO-RS: search studies");
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier = add_query_keys(build_study_identifier(&params), raw.as_deref());
@@ -168,7 +169,7 @@ pub async fn search_series(
     Query(params): Query<SeriesQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    info!(study_uid = %study_uid, params = ?params, "QIDO-RS: search series");
+    info!(study_uid = %study_uid, query = ?redact::raw_query(raw.as_deref().unwrap_or_default()), "QIDO-RS: search series");
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier = add_query_keys(build_series_identifier(&study_uid, &params), raw.as_deref());
@@ -195,7 +196,7 @@ pub async fn search_instances(
     Query(params): Query<InstanceQueryParams>,
     RawQuery(raw): RawQuery,
 ) -> Response {
-    info!(study_uid = %study_uid, series_uid = %series_uid, query = ?raw, "QIDO-RS: search instances");
+    info!(study_uid = %study_uid, series_uid = %series_uid, query = ?redact::raw_query(raw.as_deref().unwrap_or_default()), "QIDO-RS: search instances");
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let built = build_instance_identifier(&study_uid, &series_uid, &params);

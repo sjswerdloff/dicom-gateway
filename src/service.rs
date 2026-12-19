@@ -196,6 +196,8 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     };
     // Before the listeners and the admin UI read their certificates.
     let cert_baseline = crate::cert_watch::Baseline::take(&config, &config_path);
+    // Before the runtime: its HTTP client is a blocking one.
+    let telemetry = crate::telemetry::start(&config, &config_path, &gateway);
     let admin_opts = crate::admin::prepare(&config, &config_path);
     let archive_browser_opts = crate::archive_browser::prepare(&config);
 
@@ -231,6 +233,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     // Flush the archive WAL before the process exits, matching the foreground path.
     if let Some(store) = gateway_for_shutdown.archive_store.get() {
         store.checkpoint();
+    }
+    if let Some(telemetry) = telemetry {
+        telemetry.stop(crate::telemetry::STOP_LIMIT);
     }
 
     let exit_code = match result {

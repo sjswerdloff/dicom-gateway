@@ -213,14 +213,10 @@ impl QidoClient {
     // ── Logging helpers ───────────────────────────────────────────────────────
 
     fn log_request(&self, url: &str, filters: &[(Tag, String)]) {
-        let filter_display: Vec<String> = filters
-            .iter()
-            .map(|(t, v)| format!("{:04X}{:04X}={}", t.group(), t.element(), v))
-            .collect();
         info!(
             method = "GET",
             url = url,
-            filters = %filter_display.join("&"),
+            filters = %crate::redact::filters(filters),
             "QIDO-RS request"
         );
     }

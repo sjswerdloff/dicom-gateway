@@ -382,7 +382,7 @@ pub(super) fn build_router(state: AdminState) -> Router {
     router
         .layer(middleware::from_fn_with_state(state.clone(), require_session))
         .layer(middleware::from_fn(security_headers))
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(crate::redact::request_span::<axum::body::Body>))
         .with_state(state)
 }
 

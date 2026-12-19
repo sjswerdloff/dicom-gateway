@@ -64,7 +64,7 @@ where
         let tag = elem.header().tag;
         if let Ok(val) = elem.value().to_str() {
             if !val.trim().is_empty() {
-                debug!(tag = %tag, value = %val, "C-FIND identifier attribute (with value)");
+                debug!(key = %crate::redact::filters(&[(tag, val.trim().to_string())]), "C-FIND identifier attribute (with value)");
             } else {
                 debug!(tag = %tag, "C-FIND identifier attribute (empty)");
             }

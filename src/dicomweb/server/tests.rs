@@ -2068,3 +2068,90 @@ async fn retrieve_resources_without_wado_offer_only_what_is_left() {
     assert_eq!(allow, "OPTIONS", "deletion is off in the test state too");
     handle.abort();
 }
+
+// ── Patient data in the log ──────────────────────────────────────────────────
+
+/// Collects what a log file would get.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Search with `MARKER` as patient name at every level through a DICOMweb
+/// backend at `backend_url`, returning the debug log and the answers' bodies.
+async fn searched_for_marker(backend_url: String) -> (String, String) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_ansi(false)
+        .with_writer(move || writer.clone())
+        .finish();
+    // The test's runtime runs every task on this thread.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let backend = crate::backend::tests::dicomweb_backend(&crate::backend::tests::dw_cfg(backend_url));
+    let (base, handle) = start_server_for(test_gateway(), backend, Vec::new()).await;
+    let mut bodies = String::new();
+    for path in ["studies", "studies/1.2/series", "studies/1.2/series/1.3/instances"] {
+        let resp = client()
+            .get(format!("{base}/dicomweb/{path}?PatientName=MARKER&limit=7"))
+            .send()
+            .await
+            .unwrap();
+        bodies.push_str(&resp.text().await.unwrap());
+    }
+    handle.abort();
+    let log = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    (log, bodies)
+}
+
+fn assert_no_marker((log, bodies): &(String, String)) {
+    let leaks: Vec<_> = log.lines().filter(|l| l.contains("MARKER")).collect();
+    assert!(leaks.is_empty(), "patient name logged:\n{}", leaks.join("\n"));
+    assert!(!bodies.contains("MARKER"), "patient name in an error answer: {bodies}");
+    assert!(log.contains("QIDO-RS: search studies"), "nothing captured");
+    assert!(log.contains("PatientName&limit=7"), "the names should stay visible");
+}
+
+#[tokio::test]
+async fn a_search_does_not_log_the_patient() {
+    let pacs = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(200).set_body_string("[]"))
+        .mount(&pacs)
+        .await;
+    assert_no_marker(&searched_for_marker(pacs.uri()).await);
+    let sent = pacs.received_requests().await.unwrap();
+    assert!(sent.iter().any(|r| r.url.query().is_some_and(|q| q.contains("MARKER"))), "still searched for");
+}
+
+#[tokio::test]
+async fn a_search_a_busy_backend_refuses_does_not_log_the_patient() {
+    let pacs = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::any())
+        .respond_with(wiremock::ResponseTemplate::new(503).insert_header("retry-after", "0"))
+        .mount(&pacs)
+        .await;
+    let seen = searched_for_marker(pacs.uri()).await;
+    assert_no_marker(&seen);
+    assert!(seen.0.contains("still busy, giving up"), "the retry path ran");
+}
+
+#[tokio::test]
+async fn a_search_on_an_unreachable_backend_does_not_log_the_patient() {
+    // Bound and dropped, so nothing listens there.
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let seen = searched_for_marker(format!("http://127.0.0.1:{port}")).await;
+    assert_no_marker(&seen);
+    assert!(seen.1.contains("connect") || seen.0.contains("failed"), "the request failed: {}", seen.1);
+}
