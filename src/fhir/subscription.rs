@@ -13,7 +13,7 @@
 //! FHIR R4 Subscription resource: CRUD handlers and REST-hook delivery task.
 
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::{
     extract::{rejection::JsonRejection, OriginalUri, Path, RawQuery, State},
@@ -27,6 +27,7 @@ use crate::{
     app_state::AppState,
     archive::{CfindFilters, SubscriptionRow},
     backend::Backend,
+    telemetry::Task,
     tui::state::SubscriptionEvent,
 };
 use super::{
@@ -500,6 +501,9 @@ pub fn start_subscription_delivery_task(
                 Ok(e) => e,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                     warn!(skipped = n, "FHIR subscription delivery task lagged; events dropped");
+                    if let Some(t) = state.gateway.perf.telemetry() {
+                        t.background_dropped(Task::FhirNotification, n);
+                    }
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -518,6 +522,12 @@ pub fn start_subscription_delivery_task(
                 "Subscription delivery: handling SubscriptionEvent"
             );
 
+            let measured = |started: Instant, ok: bool| {
+                if let Some(t) = state.gateway.perf.telemetry() {
+                    t.background(Task::FhirNotification, started.elapsed(), ok);
+                }
+            };
+            let started = Instant::now();
             let result = tokio::task::block_in_place(|| {
                 process_event(&store, &event, endpoint_url.as_deref())
             });
@@ -526,6 +536,7 @@ pub fn start_subscription_delivery_task(
                 Ok(d) => d,
                 Err(e) => {
                     error!(err = ?e, "Failed to build subscription notifications");
+                    measured(started, false);
                     continue;
                 }
             };
@@ -537,7 +548,9 @@ pub fn start_subscription_delivery_task(
                 );
             }
             for (sub_id, headers, endpoint, bundle) in deliveries {
-                deliver(&client, &store, &sub_id, &headers, &endpoint, bundle).await;
+                let started = Instant::now();
+                let ok = deliver(&client, &store, &sub_id, &headers, &endpoint, bundle).await;
+                measured(started, ok);
             }
         }
     });
@@ -622,6 +635,7 @@ fn process_event(
     Ok(deliveries)
 }
 
+/// Send one notification; whether the subscriber took it.
 async fn deliver(
     client: &reqwest::Client,
     store: &crate::archive::ArchiveStore,
@@ -629,7 +643,7 @@ async fn deliver(
     extra_headers: &[String],
     endpoint: &str,
     bundle: Option<HistoryBundle>,
-) {
+) -> bool {
     let mut req = client.post(endpoint);
     if bundle.is_some() {
         req = req.header(reqwest::header::CONTENT_TYPE, "application/fhir+json");
@@ -649,6 +663,7 @@ async fn deliver(
     match result {
         Ok(resp) if resp.status().is_success() => {
             info!(sub_id, endpoint, status = %resp.status(), "Subscription delivery succeeded");
+            true
         }
         Ok(resp) => {
             let msg = format!("HTTP {}", resp.status());
@@ -656,6 +671,7 @@ async fn deliver(
             let _ = tokio::task::block_in_place(|| {
                 store.update_subscription_status(sub_id, "error", Some(&msg))
             });
+            false
         }
         Err(e) => {
             let msg = e.to_string();
@@ -663,6 +679,7 @@ async fn deliver(
             let _ = tokio::task::block_in_place(|| {
                 store.update_subscription_status(sub_id, "error", Some(&msg))
             });
+            false
         }
     }
 }

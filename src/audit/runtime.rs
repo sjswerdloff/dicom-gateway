@@ -46,6 +46,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long shutdown waits for the ARR to take what is spooled; the rest is
 /// sent on the next start.
 const SEND_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
+/// Audit events and messages lost since the process started, for the metrics.
+pub(crate) static LOST: AtomicU64 = AtomicU64::new(0);
 const APP_NAME: &str = "dicom-gateway";
 
 /// How every message is labelled: fixed for the life of the process.
@@ -90,7 +92,7 @@ impl Identity {
 }
 
 /// The host name for the syslog header and the default `AuditSourceID`.
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let from_env = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
     let from_file = || std::fs::read_to_string("/etc/hostname").ok();
     from_env
@@ -273,12 +275,14 @@ async fn write(to: &Destinations, identity: &Identity, dropped: &AtomicU64, mut 
     // Report losses ahead of the batch that follows them.
     let lost = dropped.swap(0, Ordering::Relaxed);
     if lost > 0 {
+        LOST.fetch_add(lost, Ordering::Relaxed);
         warn!(lost, "Audit queue was full; events were dropped");
         batch.insert(0, dropped_alert(identity, "audit-queue", format!("{lost} audit events dropped: the audit queue was full")));
     }
     if let Some(forward) = &to.forward {
         let unsent = forward.spool.take_dropped();
         if unsent > 0 {
+            LOST.fetch_add(unsent, Ordering::Relaxed);
             warn!(unsent, "Audit spool was full; messages were not forwarded");
             batch.insert(0, dropped_alert(
                 identity,

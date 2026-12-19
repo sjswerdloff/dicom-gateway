@@ -32,6 +32,7 @@ mod script;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use anyhow::{anyhow, bail, Context, Result};
 use rhai::{Array, ImmutableString};
@@ -41,6 +42,7 @@ use tracing::{info, warn};
 use crate::audit::{context::Parties, Actor, AuditScope, DataAction, ScopeTemplate};
 use crate::backend::{Backend, BackendTrait, InstanceData, ReadAheadBudget, Stored};
 use crate::config::{PipelineConfig, ScpConfig};
+use crate::telemetry::Task;
 use crate::tui::GatewayState;
 use crate::tui::state::{SubscriptionEvent, TransferEntry, TransferProtocol};
 
@@ -327,7 +329,11 @@ impl Emitter {
 /// Accessed, create) and, for a relaying backend, their transfer to it with
 /// the pipeline as requestor.
 async fn store(ae_title: &str, backend: &Backend, gateway: &GatewayState, batch: Batch) {
+    let started = Instant::now();
     let outcomes = backend.store_batch(&batch.instances, batch.token.as_deref()).await;
+    if let Some(t) = gateway.perf.telemetry() {
+        t.background(Task::PipelineStore, started.elapsed(), outcomes.iter().all(Result::is_ok));
+    }
     let mut audit = gateway.audit().map(|ctx| {
         let actor = Actor::pipeline(ae_title);
         let token = batch.token.as_deref();

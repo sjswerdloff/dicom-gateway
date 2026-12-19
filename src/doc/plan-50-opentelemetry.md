@@ -1,7 +1,9 @@
 # Plan 50 — Monitoring through OpenTelemetry
 
 > *Status: written 2026-12-19. Part A implemented 2026-12-19, unit-tested, not
-> tried on a live instance. Parts B–D open, see the questions at the end.*
+> tried on a live instance. Part B implemented 2026-12-19, unit-tested, and
+> verified on a Linux scratch archive against a real collector; not run on
+> Windows. Parts C and D open.*
 
 ## Problem
 
@@ -75,7 +77,6 @@ endpoint = "https://collector.example:4318"
 headers = { Authorization = "Bearer ..." }
 # CA or the collector's own certificate; without it the OS store.
 tls_ca_cert = "collector-ca.pem"
-metrics = true
 interval_secs = 60
 # Label operations with the calling AE title. Adds one set of series per peer.
 peer_label = false
@@ -96,9 +97,8 @@ Resource attributes identify the instance: `service.name = "dicom-gateway"`,
 `service.version`, `service.instance.id` (from `config::instance_name`),
 `host.name`, and the top-level `name` as `dicom_gateway.instance.name`.
 
-The SDK also reads `OTEL_*` environment variables. `config.toml` wins where both
-are set; a test pins that down, since the precedence is the SDK's and could
-change with an update.
+The SDK also reads `OTEL_*` environment variables. `config.toml` wins for the
+endpoint; for headers the environment wins, which is the SDK's rule.
 
 ## Part A — Search values out of the log
 
@@ -141,6 +141,20 @@ Log files written before the update still contain such values until
 `retain_days` removes them. The release notes should say so.
 
 ## Part B — Metrics
+
+Built as described below, with these differences:
+
+- No `metrics` switch: metrics are the only signal so far, so `enabled` does it.
+- The exporter does not follow redirects, because `reqwest` would take the
+  configured headers along to another host.
+- Failed exports are not retried within an interval. The values are running
+  totals, so the next export makes up for a lost one.
+- An outage is logged once when it starts and once when it ends. The SDK's own
+  messages were two lines per interval.
+- `[otel] tls_ca_cert` is watched for renewal. The check before the restart only
+  reads the PEM file, because the blocking client cannot be built there.
+- Of the background tasks, a failing FHIR push was verified live. The hooks for
+  notifications, pipeline batches and dropped events have no test of their own.
 
 ### 1. Dependencies and module
 
@@ -333,10 +347,7 @@ same without any change to the gateway. That is the preferred way.
 
 ## Open questions
 
-1. **What receives the data?** With Prometheus alone, the `/metrics` endpoint
-   may be the better part B. The plan assumes a collector or an OTLP-capable
-   system.
-2. **Is the AE title wanted as a label** on internal instances? It decides
-   whether `peer_label` is needed in the first version.
-3. **Part A as its own release?** Recommended: it fixes an existing problem and
-   should not wait for the rest.
+1. **What receives the data?** Part B was built for a collector or an
+   OTLP-capable system. A site with Prometheus alone needs a collector in
+   between, or the `/metrics` endpoint above.
+2. **Are parts C and D wanted?** To be decided once the metrics are in use.

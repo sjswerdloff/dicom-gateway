@@ -30,6 +30,7 @@ use crate::{
     archive::CfindFilters,
     backend::{tls, Backend},
     config::{FhirConfig, FhirOAuthConfig},
+    telemetry::Task,
     tui::state::SubscriptionEvent,
 };
 use super::{
@@ -353,6 +354,9 @@ pub fn start_fhir_backend_push_task(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         warn!(skipped = n, "FHIR backend push task lagged; events dropped");
+                        if let Some(t) = state.gateway.perf.telemetry() {
+                            t.background_dropped(Task::FhirPush, n);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -364,7 +368,15 @@ pub fn start_fhir_backend_push_task(
                         .collect();
                     for study_uid in ready {
                         pending.remove(&study_uid);
-                        push_study(&state, &client, &study_uid).await;
+                        let started = Instant::now();
+                        let result = push_study(&state, &client, &study_uid).await;
+                        if let Some(t) = state.gateway.perf.telemetry() {
+                            t.background(Task::FhirPush, started.elapsed(), result.is_ok());
+                        }
+                        match result {
+                            Ok(()) => info!(study_uid, "FHIR backend push: completed"),
+                            Err(e) => error!(study_uid, err = ?e, "FHIR backend push failed"),
+                        }
                     }
                 }
             }
@@ -375,15 +387,15 @@ pub fn start_fhir_backend_push_task(
 /// Push the current snapshot of `study_uid` from the local archive to the FHIR
 /// server. Best-effort: errors are logged and the study is not retried unless a
 /// fresh event re-arms the debounce.
-async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) {
+async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) -> Result<()> {
     let store = match state.backend.as_ref() {
         Backend::LocalArchive(s) => Arc::clone(s),
-        _ => return,
+        _ => return Ok(()),
     };
 
     info!(study_uid, "FHIR push: pushing debounced study");
 
-    let load_result = tokio::task::block_in_place(|| {
+    let (patient, imaging_study) = tokio::task::block_in_place(|| {
         let filters = CfindFilters {
             study_instance_uid: Some(study_uid.to_string()),
             ..Default::default()
@@ -410,31 +422,11 @@ async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) 
         let patient = study_row_to_patient(&study_row);
         let imaging_study = study_row_to_imaging_study(&study_row, series, None);
         Ok::<_, anyhow::Error>((patient, imaging_study))
-    });
+    })
+    .context("archive load")?;
 
-    let (patient, imaging_study) = match load_result {
-        Ok(r) => r,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: archive load failed");
-            return;
-        }
-    };
-
-    let patient_json = match serde_json::to_value(&patient) {
-        Ok(v) => v,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: serialize Patient");
-            return;
-        }
-    };
-
-    let token = match client.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: OAuth failed");
-            return;
-        }
-    };
+    let patient_json = serde_json::to_value(&patient).context("serialize Patient")?;
+    let token = client.get_token().await.context("OAuth")?;
     let token_ref = token.as_deref();
 
     let patient_server_id = match client.ensure_patient(&patient_json, token_ref).await {
@@ -446,9 +438,5 @@ async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) 
         }
     };
 
-    if let Err(e) = client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await {
-        error!(study_uid, err = ?e, "FHIR backend push: push_imaging_study failed");
-    } else {
-        info!(study_uid, "FHIR backend push: completed");
-    }
+    client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await
 }
