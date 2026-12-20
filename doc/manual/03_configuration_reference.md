@@ -471,20 +471,23 @@ Sends every record to a remote ARR (ITI-20) as syslog. Messages are spooled on d
 | `spool_dir` | path | `audit/<instance>-spool` | Where messages wait until the ARR has them |
 | `spool_max_bytes` | integer | `104857600` (100 MiB) | Beyond this, new messages are not spooled; the loss is recorded as a Security Alert |
 
-## `[otel]` — Metrics export
+## `[otel]` — Metrics and traces
 
-Sends the gateway's metrics to an OpenTelemetry collector, over OTLP/HTTP with protobuf. Without this section nothing is sent. What is exported, and how to use it, is in [Monitoring](06_operations.md#monitoring).
+Sends the gateway's metrics, and traces if you want them, to an OpenTelemetry collector, over OTLP/HTTP with protobuf. Without this section nothing is sent. What is exported, and how to use it, is in [Monitoring](06_operations.md#monitoring).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `true` | `false` keeps the settings but sends nothing |
-| `endpoint` | string | — | Base address of the collector, e.g. `"https://collector.example.org:4318"`; `/v1/metrics` is appended. Required |
+| `endpoint` | string | — | Base address of the collector, e.g. `"https://collector.example.org:4318"`; `/v1/metrics` and `/v1/traces` are appended. Required |
 | `headers` | table | `{}` | Sent with every export, typically a token: `{ Authorization = "Bearer ..." }`. A secret |
 | `tls_ca_cert` | path | OS trust store | CA, or the collector's own certificate, to trust |
-| `interval_secs` | integer | `60` | Time between two exports |
-| `peer_label` | bool | `false` | Label DIMSE operations with the calling AE title. Every AE title adds time series, and any caller can invent one: leave it off on an instance open to unknown callers |
+| `interval_secs` | integer | `60` | Time between two exports of the metrics. Traces are sent within seconds |
+| `peer_label` | bool | `false` | Label DIMSE operations with the calling AE title. Every AE title adds time series, and any caller can invent one: leave it off on an instance open to unknown callers. Also names the caller in its traces |
+| `traces` | bool | `false` | Also send [traces](06_operations.md#traces) of operations and background tasks |
+| `sample_ratio` | number | `0.1` | Share of them that is traced, from `0` to `1`. Decided when one starts, so it cannot pick out the failed ones |
+| `propagate` | bool | `false` | Continue the trace an HTTP client names in a `traceparent` header, and send that header to the DICOMweb backend. A client can then have its requests traced whatever `sample_ratio` says, and the backend receives your trace IDs: leave it off on an instance open to unknown clients or with another party's backend |
 
-A wrong value here is logged as an error, and the gateway runs without metrics. The section can only be edited in a text editor; saving from the browser leaves it as it is.
+A wrong value here is logged as an error, and the gateway runs without metrics and traces. The section can only be edited in a text editor; saving from the browser leaves it as it is.
 
 The exporter also reads the standard `OTEL_*` environment variables. `OTEL_EXPORTER_OTLP_HEADERS` adds to `headers` and wins for the same name, which keeps a token out of the file. `OTEL_RESOURCE_ATTRIBUTES` adds attributes of your own, e.g. `deployment.environment.name=test`. The keys above win over the variables for the endpoint and the interval.
 

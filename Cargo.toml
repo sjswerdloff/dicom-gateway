@@ -68,9 +68,9 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Metrics export over OTLP/HTTP (plan 50). The exporter sends from a thread of
 # its own without a Tokio runtime, hence the blocking client; `reqwest-client`
 # would take precedence over it and fail there.
-opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
-opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "internal-logs"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics"] }
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics", "trace"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "trace", "internal-logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics", "trace"] }
 
 # CLI
 clap = { version = "4", features = ["derive"] }

@@ -42,7 +42,7 @@ use dicom_gateway::snapshot::{
 use futures_util::{Stream, StreamExt};
 
 use crate::backend::InstanceId;
-use crate::telemetry::{Instruments, Operation};
+use crate::telemetry::{ChildSpan, FinishedAssociation, FinishedRequest, Instruments, OpTrace, Operation};
 
 /// Recent operations kept per client for the table and the chart, so a busy
 /// client cannot push a quiet one's operations out.
@@ -325,6 +325,8 @@ struct MeterInner {
     dimse: AtomicBool,
     /// Finished requests, for the summary and the detail view.
     request_log: Mutex<RequestLog>,
+    /// Set by [`PerfRecorder::trace`] when traces are exported.
+    trace: std::sync::OnceLock<OpTrace>,
 }
 
 /// What an operation was about, for its detail view.
@@ -402,11 +404,18 @@ impl OpMeter {
             relayed: AtomicBool::new(false),
             dimse: AtomicBool::new(false),
             request_log: Mutex::new(RequestLog::default()),
+            trace: std::sync::OnceLock::new(),
         }))
     }
 
     pub fn elapsed(&self) -> Duration {
         self.0.started.elapsed()
+    }
+
+    /// The wall time `us` into the operation. All spans of a trace are dated
+    /// this way, so a clock set meanwhile does not tear them apart.
+    fn wall(&self, us: u64) -> SystemTime {
+        self.0.started_wall + Duration::from_micros(us)
     }
 
     pub fn add_receive(&self, d: Duration) {
@@ -1182,6 +1191,7 @@ struct Pending {
     upload: Option<Arc<UploadState>>,
     /// For a DIMSE kind: what the thread driving the association reports back.
     dimse: Option<DimseDriver>,
+    span: Option<ChildSpan>,
 }
 
 impl BackendRequest {
@@ -1198,6 +1208,7 @@ impl BackendRequest {
         meter.0.requests.fetch_add(1, Ordering::Relaxed);
         let queued_us = micros(meter.elapsed());
         let dimse = kind.is_dimse().then(|| DimseDriver::of(&meter));
+        let span = meter.0.trace.get().and_then(|t| t.child(kind.id(), meter.wall(queued_us)));
         Self(Some(Box::new(Pending {
             row: RequestRow {
                 kind,
@@ -1219,6 +1230,7 @@ impl BackendRequest {
             complete: false,
             upload: None,
             dimse,
+            span,
             meter,
         })))
     }
@@ -1227,6 +1239,12 @@ impl BackendRequest {
     /// [`DimseDriver`]. Empty for an untimed request or an HTTP one.
     pub fn driver(&self) -> DimseDriver {
         self.0.as_ref().and_then(|p| p.dimse.clone()).unwrap_or_default()
+    }
+
+    /// The headers that let the backend continue the operation's trace; none
+    /// unless `[otel] propagate` is on.
+    pub fn trace_headers(&self) -> std::collections::HashMap<String, String> {
+        self.0.as_ref().and_then(|p| p.span.as_ref()).map(ChildSpan::headers).unwrap_or_default()
     }
 
     /// The scope a DIMSE query or retrieve names, as `study/<uid>`. UIDs are
@@ -1414,6 +1432,22 @@ impl Drop for BackendRequest {
         } else {
             RequestOutcome::Aborted
         };
+        if let Some(span) = p.span.take() {
+            let since_queued = |us: u64| us.saturating_sub(row.queued_us);
+            span.finish_request(
+                &FinishedRequest {
+                    dimse: row.kind.is_dimse(),
+                    outcome: row.outcome.id(),
+                    status: row.status,
+                    retries: row.retries,
+                    bytes_in: row.bytes_in,
+                    bytes_out: row.bytes_out,
+                    sent_us: row.sent_us.map(since_queued),
+                    answered_us: row.headers_us.map(since_queued),
+                },
+                p.meter.wall(row.done_us),
+            );
+        }
         let from = row.sent_us.unwrap_or(row.queued_us);
         let sample = RequestSample {
             kind: row.kind,
@@ -1980,6 +2014,8 @@ pub struct AssocMeter {
     instances: u64,
     bytes: u64,
     outcome: AssocOutcome,
+    /// The operation it was opened for, when that is traced.
+    span: Option<ChildSpan>,
 }
 
 impl AssocMeter {
@@ -1998,6 +2034,7 @@ impl AssocMeter {
             instances: 0,
             bytes: 0,
             outcome: AssocOutcome::NegotiationFailed,
+            span: None,
         }
     }
 
@@ -2014,6 +2051,12 @@ impl AssocMeter {
         meter.outbound = Some(purpose);
         meter.peer_aet = peer_aet.to_string();
         meter
+    }
+
+    /// Show the association in the trace of the operation it is opened for.
+    pub fn part_of(mut self, meter: &OpMeter) -> Self {
+        self.span = meter.0.trace.get().and_then(|t| t.child("destination_association", self.started_wall));
+        self
     }
 
     /// A-ASSOCIATE-AC sent (inbound) or received (outbound). Until a clean end
@@ -2068,6 +2111,19 @@ impl AssocMeter {
 
 impl Drop for AssocMeter {
     fn drop(&mut self) {
+        let total = self.started.elapsed();
+        if let Some(span) = self.span.take() {
+            span.finish_association(
+                &FinishedAssociation {
+                    id: self.id,
+                    outcome: self.outcome.id(),
+                    setup_us: self.setup.map(micros),
+                    instances: self.instances,
+                    bytes: self.bytes,
+                },
+                self.started_wall + total,
+            );
+        }
         self.perf.record_assoc(AssocRecord {
             seq: 0,
             assoc_id: self.id,
@@ -2075,7 +2131,7 @@ impl Drop for AssocMeter {
             peer_aet: std::mem::take(&mut self.peer_aet),
             peer_addr: std::mem::take(&mut self.peer_addr),
             started: self.started_wall,
-            total_us: micros(self.started.elapsed()),
+            total_us: micros(total),
             setup_us: self.setup.map(micros),
             ops: self.ops,
             instances: self.instances,
@@ -2837,9 +2893,9 @@ fn summarise<'a>(
         .collect()
 }
 
-/// Export one finished operation and its backend requests.
-fn export_op(to: &Instruments, record: &OpRecord, samples: &[RequestSample], retries: u64) {
-    to.operation(&Operation {
+/// Export one finished operation and its backend requests, and end its trace.
+fn export_op(to: &Instruments, meter: &OpMeter, record: &OpRecord, samples: &[RequestSample], retries: u64) {
+    let operation = Operation {
         operation: record.kind.id(),
         backend: record.via,
         outcome: record.outcome.id(),
@@ -2856,13 +2912,23 @@ fn export_op(to: &Instruments, record: &OpRecord, samples: &[RequestSample], ret
         instances: record.instances,
         bytes: record.bytes,
         retries,
-    });
+        association: record.assoc_id,
+        status: record.status,
+        first_us: record.first_us,
+        archive_us: record
+            .archive
+            .map(|[db, file, queue, pickup]| [("database", db), ("file", file), ("queue", queue), ("pickup", pickup)]),
+    };
+    to.operation(&operation);
+    if let Some(trace) = meter.0.trace.get() {
+        trace.finish(&operation, to.peer_label, meter.wall(record.total_us));
+    }
     for sample in samples {
         to.backend_request(sample.kind.id(), sample.outcome.id(), sample.total_us);
     }
 }
 
-// In-memory store of finished measurements. One short lock per finished
+/// In-memory store of finished measurements. One short lock per finished
 /// operation or association; nothing on the path of work still in flight.
 pub struct PerfRecorder {
     epoch: Instant,
@@ -2910,6 +2976,18 @@ impl PerfRecorder {
     /// nothing is exported.
     pub fn telemetry(&self) -> Option<&Instruments> {
         self.telemetry.get()
+    }
+
+    /// Start the trace of the operation `meter` times, when traces are
+    /// exported and `kind` is recorded. `headers` are those of an HTTP
+    /// request. Call it before the operation reaches the backend, whose
+    /// requests join the trace.
+    pub fn trace(&self, meter: &OpMeter, kind: OpKind, headers: Option<&axum::http::HeaderMap>) {
+        if let Some(traces) = self.telemetry.get().and_then(|t| t.traces.as_ref())
+            && self.is_recorded(kind)
+        {
+            meter.0.trace.get_or_init(|| traces.operation(kind.id(), meter.0.started_wall, headers));
+        }
     }
 
     /// Apply `[performance] exclude` at startup. Returns the entries that name
@@ -3003,7 +3081,7 @@ impl PerfRecorder {
             rows_evicted: false,
         };
         if let Some(t) = self.telemetry.get() {
-            export_op(t, &record, &log.samples, m.retries.load(Ordering::Relaxed));
+            export_op(t, meter, &record, &log.samples, m.retries.load(Ordering::Relaxed));
         }
         self.push_op(record, &log.samples, who);
     }

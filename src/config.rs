@@ -489,14 +489,14 @@ pub struct FhirConfig {
 
 // ── OpenTelemetry ─────────────────────────────────────────────────────────────
 
-/// Metrics export over OTLP/HTTP. Not checked by [`validate`]: a mistake here
-/// costs the metrics, never the gateway's service.
+/// Metrics and trace export over OTLP/HTTP. Not checked by [`validate`]: a mistake here
+/// costs the export, never the gateway's service.
 #[derive(Clone, Deserialize)]
 pub struct OtelConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Base address of the collector, e.g. `http://collector:4318`;
-    /// `/v1/metrics` is appended.
+    /// `/v1/metrics` and `/v1/traces` are appended.
     #[serde(default)]
     pub endpoint: String,
     /// Sent with every export, typically a token.
@@ -511,6 +511,17 @@ pub struct OtelConfig {
     /// series of its own.
     #[serde(default)]
     pub peer_label: bool,
+    /// Also send a trace of each sampled operation and background task.
+    #[serde(default)]
+    pub traces: bool,
+    /// Share of the operations traced, 0 to 1. Decided when one starts.
+    #[serde(default = "default_otel_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Continue the trace an HTTP client names in `traceparent`, and name ours
+    /// to the DICOMweb backend. A client can then have its requests traced
+    /// whatever `sample_ratio` says.
+    #[serde(default)]
+    pub propagate: bool,
 }
 
 /// Without the headers' values, which are secrets.
@@ -523,11 +534,15 @@ impl std::fmt::Debug for OtelConfig {
             .field("tls_ca_cert", &self.tls_ca_cert)
             .field("interval_secs", &self.interval_secs)
             .field("peer_label", &self.peer_label)
+            .field("traces", &self.traces)
+            .field("sample_ratio", &self.sample_ratio)
+            .field("propagate", &self.propagate)
             .finish()
     }
 }
 
 fn default_otel_interval_secs() -> u64 { 60 }
+fn default_otel_sample_ratio() -> f64 { 0.1 }
 
 // ── ATNA ──────────────────────────────────────────────────────────────────────
 

@@ -9,9 +9,11 @@ use opentelemetry_sdk::metrics::{
     data::{AggregatedMetrics, MetricData, ResourceMetrics},
     InMemoryMetricExporter,
 };
+use opentelemetry::trace::{SpanId, Status};
+use opentelemetry_sdk::trace::InMemorySpanExporter;
 
 use super::*;
-use crate::perf::{AssocMeter, AssocOutcome, AssocPurpose, OpDone, OpKind, OpMeter, Outcome};
+use crate::perf::{AssocMeter, AssocOutcome, AssocPurpose, BackendRequest, OpDone, OpKind, OpMeter, Outcome, RequestKind};
 
 fn config(otel: &str) -> Config {
     toml::from_str(&format!("[otel]\n{otel}")).unwrap()
@@ -60,7 +62,7 @@ fn exported(peer_label: bool, work: impl FnOnce(&Arc<GatewayState>)) -> BTreeMap
     let meter = provider.meter("test");
     let gateway = crate::pipeline::test_support::gateway();
     observe(&meter, &config(""), &gateway);
-    gateway.perf.export_to(Instruments::new(&meter, peer_label));
+    gateway.perf.export_to(Instruments::new(&meter, peer_label, None));
     work(&gateway);
     provider.force_flush().unwrap();
     series(&memory.get_finished_metrics().unwrap())
@@ -90,7 +92,7 @@ fn some_work(gateway: &Arc<GatewayState>) {
     gateway.http_active.store(3, Ordering::Relaxed);
 
     let telemetry = gateway.perf.telemetry().unwrap();
-    telemetry.background(Task::FhirPush, Duration::from_millis(20), false);
+    telemetry.background(Task::FhirPush, Duration::from_millis(20), false, &[]);
     telemetry.background_dropped(Task::FhirPush, 5);
 }
 
@@ -211,7 +213,7 @@ fn an_outage_is_logged_once_with_its_end() {
         .with_writer(move || file.try_clone().unwrap())
         .finish();
     let away = Arc::new(AtomicBool::new(true));
-    let quiet = Quiet { inner: Away(Arc::clone(&away)), failing: AtomicBool::new(false) };
+    let quiet = Quiet::new(Away(Arc::clone(&away)), "metrics");
     let metrics = ResourceMetrics::default();
     let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
     tracing::subscriber::with_default(subscriber, || {
@@ -235,6 +237,8 @@ fn an_unusable_section_runs_without_metrics() {
         "endpoint = \"http://c:4318\"\ninterval_secs = 0",
         "endpoint = \"http://c:4318\"\nheaders = { \"bad name\" = \"x\" }",
         "endpoint = \"https://c:4318\"\ntls_ca_cert = \"/nowhere/ca.pem\"",
+        "endpoint = \"http://c:4318\"\ntraces = true\nsample_ratio = 10",
+        "endpoint = \"http://c:4318\"\ntraces = true\nsample_ratio = nan",
     ] {
         let gateway = crate::pipeline::test_support::gateway();
         assert!(start(&config(otel), Path::new("gw.toml"), &gateway).is_none(), "{otel}");
@@ -256,4 +260,218 @@ fn header_values_stay_out_of_messages() {
     let otel = cfg.telemetry().unwrap();
     assert!(!format!("{otel:?}").contains("geheim"));
     assert!(!format!("{:#}", checked_headers(otel).unwrap_err()).contains("geheim"));
+}
+
+// ── Traces ────────────────────────────────────────────────────────────────────
+
+/// Trace what `gateway` does from now on, into memory.
+pub(crate) fn trace_into_memory(gateway: &GatewayState, ratio: f64, propagate: bool) -> InMemorySpanExporter {
+    let memory = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(memory.clone())
+        .with_sampler(Sampler::ParentBased(Box::new(Sampler::TraceIdRatioBased(ratio))))
+        .build();
+    let meter = SdkMeterProvider::builder().build().meter("test");
+    gateway.perf.export_to(Instruments::new(&meter, false, Some(Traces::new(&provider, propagate))));
+    memory
+}
+
+/// The value of one of the span's attributes, as text; empty without it.
+pub(crate) fn attribute(span: &SpanData, name: &str) -> String {
+    span.attributes.iter().find(|kv| kv.key.as_str() == name).map(|kv| kv.value.to_string()).unwrap_or_default()
+}
+
+fn block_on<F: std::future::Future>(f: F) -> F::Output {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+}
+
+/// A C-FIND from SCANNER answered with a failed and a retried backend request.
+fn traced_find(gateway: &Arc<GatewayState>) {
+    let mut assoc = AssocMeter::start(Arc::clone(&gateway.perf), 7, "10.1.2.3:4242".into(), "dicomweb");
+    assoc.established("SCANNER");
+    let find = OpMeter::start();
+    gateway.perf.trace(&find, OpKind::CFind, None);
+    find.scope(Some("1.2.840.99"), None, None);
+    let query = [("PatientName".to_string(), "DOE".to_string())];
+    block_on(find.backend(async {
+        let mut failed = BackendRequest::current(RequestKind::Qido);
+        failed.target("GET", "http://pacs", "http://pacs/studies/1.2.840.99", &query);
+        failed.attempt(async {}).await;
+        failed.responded(503);
+        failed.failed("http://pacs said no to DOE");
+        drop(failed);
+        let mut retried = BackendRequest::current(RequestKind::Wado);
+        retried.retry_pause(async {}).await;
+        retried.attempt(async {}).await;
+        retried.responded(200);
+        retried.received(70);
+        retried.complete();
+    }));
+    assoc.record(&find, OpKind::CFind, 0xC001);
+}
+
+#[test]
+fn an_operation_is_a_trace_with_its_backend_requests() {
+    let gateway = crate::pipeline::test_support::gateway();
+    let memory = trace_into_memory(&gateway, 1.0, false);
+    traced_find(&gateway);
+    let spans = memory.get_finished_spans().unwrap();
+    let names: Vec<&str> = spans.iter().map(|s| s.name.as_ref()).collect();
+    assert_eq!(names, ["qido", "wado", "c_find"]);
+    let (qido, wado, find) = (&spans[0], &spans[1], &spans[2]);
+
+    assert_eq!(find.parent_span_id, SpanId::INVALID);
+    for request in [qido, wado] {
+        assert_eq!(request.parent_span_id, find.span_context.span_id());
+        assert_eq!(request.span_context.trace_id(), find.span_context.trace_id());
+        assert!(find.start_time <= request.start_time && request.end_time <= find.end_time);
+    }
+    assert_eq!(attribute(find, "dicom_gateway.outcome"), "failure");
+    assert_eq!(attribute(find, "dicom_gateway.dimse.status"), 0xC001.to_string());
+    assert_eq!(attribute(find, "dicom_gateway.association.id"), "7");
+    assert!(!attribute(find, "dicom_gateway.phase.backend").is_empty());
+    assert!(matches!(find.status, Status::Error { .. }));
+    assert_eq!(attribute(qido, "http.response.status_code"), "503");
+    assert!(matches!(qido.status, Status::Error { .. }));
+    assert_eq!(attribute(wado, "dicom_gateway.retries"), "1");
+    assert_eq!(attribute(wado, "dicom_gateway.bytes_in"), "70");
+    assert_eq!(wado.status, Status::Unset);
+
+    let all = format!("{spans:?}");
+    for private in ["SCANNER", "DOE", "PatientName", "pacs", "10.1.2.3", "1.2.840"] {
+        assert!(!all.contains(private), "{private} exported: {all}");
+    }
+}
+
+#[test]
+fn without_a_sample_or_for_an_excluded_kind_nothing_is_traced() {
+    let gateway = crate::pipeline::test_support::gateway();
+    let memory = trace_into_memory(&gateway, 0.0, false);
+    traced_find(&gateway);
+    gateway.perf.telemetry().unwrap().background(Task::FhirPush, Duration::ZERO, true, &[]);
+    assert!(memory.get_finished_spans().unwrap().is_empty());
+
+    let gateway = crate::pipeline::test_support::gateway();
+    let memory = trace_into_memory(&gateway, 1.0, false);
+    gateway.perf.configure(&["c_find".to_string()]);
+    traced_find(&gateway);
+    assert!(memory.get_finished_spans().unwrap().is_empty());
+}
+
+#[test]
+fn a_background_task_is_a_trace_of_its_own() {
+    let gateway = crate::pipeline::test_support::gateway();
+    let memory = trace_into_memory(&gateway, 1.0, false);
+    let took = Duration::from_millis(1500);
+    let about = [("dicom_gateway.association.id", 7)];
+    gateway.perf.telemetry().unwrap().background(Task::PipelineStore, took, false, &about);
+    let spans = memory.get_finished_spans().unwrap();
+    assert_eq!(spans[0].name, "pipeline_store");
+    assert_eq!(spans[0].end_time.duration_since(spans[0].start_time).unwrap(), took);
+    assert_eq!(attribute(&spans[0], "dicom_gateway.association.id"), "7");
+    assert!(matches!(spans[0].status, Status::Error { .. }));
+}
+
+const CLIENT_TRACE: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+
+/// The headers a DICOMweb backend gets on behalf of a client that sent
+/// `traceparent` with `flags`, and what was traced.
+fn relayed(ratio: f64, propagate: bool, flags: &str) -> (axum::http::HeaderMap, Vec<SpanData>) {
+    let gateway = crate::pipeline::test_support::gateway();
+    let memory = trace_into_memory(&gateway, ratio, propagate);
+    let mut from_client = axum::http::HeaderMap::new();
+    let traceparent = format!("00-{CLIENT_TRACE}-00f067aa0ba902b7-{flags}");
+    from_client.insert("traceparent", traceparent.parse().unwrap());
+    let at_backend = block_on(async {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        let config: Config =
+            toml::from_str(&format!("[dicomweb]\nbase_url = \"{}\"", server.uri())).unwrap();
+        let cfg = config.dicomweb.unwrap();
+        let client = crate::dicomweb::client::build_http_client(&cfg).unwrap();
+        let op = OpMeter::start();
+        gateway.perf.trace(&op, OpKind::QidoStudies, Some(&from_client));
+        op.backend(crate::dicomweb::client::echo::echo_dicomweb(&cfg, &client, None)).await.unwrap();
+        gateway.perf.record_op(&op, OpDone {
+            kind: OpKind::QidoStudies,
+            outcome: Outcome::Success,
+            status: Some(200),
+            via: "dicomweb",
+            peer: "10.1.2.3".into(),
+            assoc_id: None,
+        });
+        server.received_requests().await.unwrap().remove(0).headers
+    });
+    (at_backend, memory.get_finished_spans().unwrap())
+}
+
+#[test]
+fn a_trace_runs_on_from_client_to_backend() {
+    // The client's decision counts, not our ratio.
+    let (headers, spans) = relayed(0.0, true, "01");
+    let (echo, qido) = (&spans[0], &spans[1]);
+    assert_eq!(qido.span_context.trace_id().to_string(), CLIENT_TRACE);
+    assert_eq!(qido.parent_span_id.to_string(), "00f067aa0ba902b7");
+    let expected = format!("00-{CLIENT_TRACE}-{}-01", echo.span_context.span_id());
+    assert_eq!(headers["traceparent"], expected.as_str(), "the backend continues the request's span");
+    assert!(!headers.contains_key("tracestate"));
+}
+
+#[test]
+fn a_client_that_does_not_sample_is_followed_too() {
+    let (headers, spans) = relayed(1.0, true, "00");
+    assert!(spans.is_empty());
+    let sent = headers["traceparent"].to_str().unwrap();
+    assert!(sent.contains(CLIENT_TRACE) && sent.ends_with("-00"), "{sent}");
+}
+
+#[test]
+fn without_propagate_no_trace_id_gets_in_or_out() {
+    let (headers, spans) = relayed(1.0, false, "01");
+    assert!(!headers.contains_key("traceparent"));
+    assert_eq!(spans.len(), 2);
+    assert!(spans.iter().all(|s| s.span_context.trace_id().to_string() != CLIENT_TRACE));
+}
+
+#[test]
+fn traces_are_sent_next_to_the_metrics_only_when_on() {
+    for traces in [false, true] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let config = config(&format!("endpoint = \"http://{address}\"\ntraces = {traces}\nsample_ratio = 1"));
+        let gateway = crate::pipeline::test_support::gateway();
+        let telemetry = start(&config, Path::new("gw.toml"), &gateway).expect("started");
+        traced_find(&gateway);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let collecting = std::thread::spawn({
+            let stopped = Arc::clone(&stopped);
+            move || {
+                let mut seen = String::new();
+                while !stopped.load(Ordering::Relaxed) {
+                    let Ok((mut stream, _)) = listener.accept() else {
+                        std::thread::sleep(Duration::from_millis(5));
+                        continue;
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+                    let mut buf = [0; 4096];
+                    while let Ok(n @ 1..) = stream.read(&mut buf) {
+                        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    }
+                    let answer = b"HTTP/1.1 200 OK\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+                    stream.write_all(answer).unwrap();
+                }
+                seen
+            }
+        });
+        telemetry.stop(Duration::from_secs(10));
+        stopped.store(true, Ordering::Relaxed);
+        let seen = collecting.join().unwrap();
+        assert!(seen.contains("POST /v1/metrics "), "{seen}");
+        assert_eq!(seen.contains("POST /v1/traces "), traces, "{seen}");
+    }
 }

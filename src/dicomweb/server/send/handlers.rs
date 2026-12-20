@@ -25,7 +25,7 @@ use std::sync::Arc;
 
 use axum::{
     extract::{ConnectInfo, Extension, Path, Query, State},
-    http::{header, StatusCode},
+    http::{header, HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -100,6 +100,7 @@ async fn handle_post_send(
     token: Option<String>,
     identifier_bytes: Vec<u8>,
     parties: Option<Parties>,
+    headers: &HeaderMap,
 ) -> Response {
     // What gets measured is the transaction, not this POST: its clock starts
     // here and stops when the background delivery has finished.
@@ -154,6 +155,7 @@ async fn handle_post_send(
     state.register_send(tx_uid.clone(), 0).await;
 
     // 6. Spawn background task.
+    state.gateway.perf.trace(&meter, OpKind::SendRs, Some(headers));
     let state_clone = Arc::clone(&state);
     let tx_uid_clone = tx_uid.clone();
     tokio::spawn(async move {
@@ -226,19 +228,21 @@ async fn handle_get_send(state: Arc<AppState>, tx_uid: String) -> Response {
 
 // ── Route handlers — studies scope ───────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_studies(
     State(state): State<Arc<AppState>>,
     Path(tx_uid): Path<String>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     identity: Option<Extension<VerifiedIdentity>>,
+    headers: HeaderMap,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<StudyQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_study_identifier(&params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties, &headers).await
 }
 
 pub async fn check_send_studies(
@@ -251,19 +255,21 @@ pub async fn check_send_studies(
 
 // ── Route handlers — series scope ─────────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_series_in_study(
     State(state): State<Arc<AppState>>,
     Path((study_uid, tx_uid)): Path<(String, String)>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     identity: Option<Extension<VerifiedIdentity>>,
+    headers: HeaderMap,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<SeriesQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_series_identifier(&study_uid, &params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties, &headers).await
 }
 
 pub async fn check_send_series_in_study(
@@ -276,19 +282,21 @@ pub async fn check_send_series_in_study(
 
 // ── Route handlers — instances scope ─────────────────────────────────────────
 
+#[allow(clippy::too_many_arguments)]
 pub async fn send_instances_in_series(
     State(state): State<Arc<AppState>>,
     Path((study_uid, series_uid, tx_uid)): Path<(String, String, String)>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(auth): Extension<Option<AuthToken>>,
     identity: Option<Extension<VerifiedIdentity>>,
+    headers: HeaderMap,
     Query(dest): Query<DestinationParam>,
     Query(params): Query<InstanceQueryParams>,
 ) -> Response {
     let token = auth.map(|t| t.0);
     let parties = audit_parties(&state, &addr, identity, token.as_deref());
     let identifier_bytes = build_instance_identifier(&study_uid, &series_uid, &params);
-    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties).await
+    handle_post_send(state, tx_uid, dest.destination, token, identifier_bytes, parties, &headers).await
 }
 
 pub async fn check_send_instances_in_series(

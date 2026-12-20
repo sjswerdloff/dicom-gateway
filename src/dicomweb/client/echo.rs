@@ -25,7 +25,7 @@ async fn probe(
 ) -> reqwest::Result<reqwest::Response> {
     let mut request = BackendRequest::current(RequestKind::Echo);
     request.target(method, base, url, &[]);
-    match request.attempt(req.send()).await {
+    match request.attempt(super::retry::traced(req, &request).send()).await {
         Ok(resp) => {
             request.responded(resp.status().as_u16());
             request.complete();

@@ -369,9 +369,10 @@ struct CStoreTarget {
 }
 
 impl CStoreTarget {
-    /// Times one association to the destination for the Performance tab,
-    /// from its first connect attempt until it is dropped.
-    fn assoc_meter(&self) -> AssocMeter {
+    /// Times one association to the destination for the Performance tab, and
+    /// for the trace of the operation `meter` times, from its first connect
+    /// attempt until it is dropped.
+    fn assoc_meter(&self, meter: &OpMeter) -> AssocMeter {
         let gateway = &self.gateway;
         AssocMeter::outbound(
             Arc::clone(&gateway.perf),
@@ -380,6 +381,7 @@ impl CStoreTarget {
             &self.dest_aet,
             AssocPurpose::Destination,
         )
+        .part_of(meter)
     }
 }
 
@@ -645,7 +647,7 @@ fn run_worker(shared: &Shared, primary: bool) {
     let exit = WorkerExit { shared, connected: Cell::new(false), in_flight: Cell::new(None) };
     let (cfg, meter) = (&shared.target.cfg, &shared.meter);
     let token = shared.token.as_deref();
-    let mut assoc_meter = shared.target.assoc_meter();
+    let mut assoc_meter = shared.target.assoc_meter(meter);
     // TLS and plain associations carry different socket types, hence the two
     // arms; both feed the same generic delivery loop.
     let refused = if cfg.use_tls_enabled() {
@@ -929,7 +931,7 @@ fn store_supplementary(
 ) -> anyhow::Result<u64> {
     let cfg = &target.cfg;
     let pairs = [(sop_class.to_string(), data_ts.to_string())];
-    let mut assoc_meter = target.assoc_meter();
+    let mut assoc_meter = target.assoc_meter(meter);
     if cfg.use_tls_enabled() {
         let assoc = meter.delivery(|| establish_association_cstore_tls(cfg, &pairs, token));
         let assoc = note_established(assoc, &mut assoc_meter, &target.dest_aet)?;
@@ -1752,6 +1754,50 @@ mod tests {
         assert_eq!(result.failed_uids.len(), 6);
         let (received, _, _, _) = dest.finish();
         assert_eq!(received, 0);
+    }
+
+    /// Each of a traced C-MOVE's associations is a part of its trace.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delivery_associations_join_the_operations_trace() {
+        use crate::{perf::{OpDone, OpKind, Outcome}, telemetry::tests::{attribute, trace_into_memory}};
+
+        let dest = Dest::start(Duration::from_millis(50), usize::MAX);
+        let gateway = test_gateway();
+        let memory = trace_into_memory(&gateway, 1.0, false);
+        let meter = OpMeter::start();
+        gateway.perf.trace(&meter, OpKind::CMove, None);
+        let delivery = dest.delivery_via(3, Arc::clone(&gateway));
+        let (backend, scope) = (backend_with(12, None), [study_identifier("1.2.3")]);
+        let result = execute_push(&backend, &scope, "STUDY", delivery, None, &meter, None, |_| {}).await;
+        assert_eq!(result.completed, 12);
+        let (_, opened, _, _) = dest.finish();
+        gateway.perf.record_op(&meter, OpDone {
+            kind: OpKind::CMove, outcome: Outcome::Success, status: Some(0), via: "test", peer: "SCU".into(), assoc_id: Some(1),
+        });
+
+        // An extra association may end a moment after the move.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut spans = loop {
+            let spans = memory.get_finished_spans().unwrap();
+            if spans.len() > opened {
+                break spans;
+            }
+            assert!(std::time::Instant::now() < deadline, "{} spans for {opened} associations", spans.len());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        let op = spans.swap_remove(spans.iter().position(|s| s.name == "c_move").unwrap());
+        assert!(opened > 1);
+        assert_eq!(spans.len(), opened);
+        let mut instances = 0;
+        for assoc in &spans {
+            assert_eq!(assoc.name, "destination_association");
+            assert_eq!(assoc.parent_span_id, op.span_context.span_id());
+            assert_eq!(attribute(assoc, "dicom_gateway.outcome"), "released");
+            assert!(!attribute(assoc, "dicom_gateway.setup").is_empty());
+            instances += attribute(assoc, "dicom_gateway.instances").parse::<u64>().unwrap();
+        }
+        assert_eq!(instances, 12);
+        assert!(!format!("{spans:?} {op:?}").contains("DEST-SCP"));
     }
 
     /// Every association to the destination is timed for the Performance tab

@@ -422,9 +422,11 @@ Renewed certificates take the same path (plan 49). A second watcher hashes the T
 - **The existing `PerfRecorder` is the source**, not spans from `#[instrument]`. Much of the work crosses blocking threads, where a current span is lost and the `OpMeter` is not. The exported numbers are those of the Performance tab.
 - **Labels from closed sets only.** UIDs, addresses, paths and error texts are never exported, and the calling AE title only when asked for.
 - **Best effort.** Recording adds to counters in memory, and a thread of the SDK sends them. An unusable `[otel]` section costs the metrics, not the start.
+- **Traces hang on the `OpMeter` too.** It holds the operation's span; backend requests and destination associations add theirs as children. A request must carry the ID of its own span, and the SDK assigns IDs itself, so spans start live rather than from the finished record. Archive, delivery and script times stay attributes: a span per query or file would give thousands per study.
+- **Traces, and passing them on (`propagate`), are separate switches, both off by default.** Trusting a client's `traceparent` lets it decide what is sampled.
 
 **Consequences:**
 - Switching an operation off in the Performance tab also stops its export.
 - The exporter uses a blocking HTTP client, which must be created and dropped outside the Tokio runtime. Both entry points (`main.rs`, `service.rs`) therefore start it before the runtime and stop it after.
-- Operation ids, outcomes and metric names are an interface: renaming one breaks dashboards.
+- Operation ids, outcomes, metric names and span attributes are an interface: renaming one breaks dashboards.
 - The audit trail stays on its own path (ADR-26), which does not lose messages while the receiver is away.

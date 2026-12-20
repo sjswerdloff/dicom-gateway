@@ -3,7 +3,9 @@
 > *Status: written 2026-12-19. Part A implemented 2026-12-19, unit-tested, not
 > tried on a live instance. Part B implemented 2026-12-19, unit-tested, and
 > verified on a Linux scratch archive against a real collector; not run on
-> Windows. Parts C and D open.*
+> Windows. Part C implemented 2026-12-20, unit-tested, and verified on Linux
+> with two relays, an archive and a real collector; not run on Windows. Part D
+> open.*
 
 ## Problem
 
@@ -91,7 +93,7 @@ logs = false
 log_level = "warn"
 ```
 
-The keys for C and D are added with those parts, not before.
+The keys for D are added with that part, not before.
 
 Resource attributes identify the instance: `service.name = "dicom-gateway"`,
 `service.version`, `service.instance.id` (from `config::instance_name`),
@@ -283,8 +285,8 @@ around the restart. Windows needs its own run as a service.
 - **Creating them:** the SDK assigns span IDs itself, and a request must carry
   the ID of its own span. The backend span therefore starts with the
   `BackendRequest` and ends when that is dropped. The operation's span is
-  started on first need, dated back to `started_wall`, and ended in
-  `record_op_from`.
+  started by `PerfRecorder::trace` as soon as its kind is known, dated back to
+  `started_wall`, and ended in `record_op_from`.
 - **One child span per association to a C-MOVE or SEND-RS destination**, with
   setup time, instances, bytes and outcome. A slow destination is a likely
   reason to look at a trace at all. `CStoreTarget::assoc_meter` in `src/push.rs`
@@ -297,7 +299,7 @@ around the restart. Windows needs its own run as a service.
 - **One root span per background task** from part B. Where a pipeline batch
   follows from one association, the span records that association's ID, as the
   operations do, rather than becoming their child: it may start long after
-  they ended. `Batch` does not carry the ID yet, so it has to be added.
+  they ended. An `on_settled` batch belongs to no association.
 - **Archive, delivery and script times stay sums**, as attributes. A span for
   each database query and file read would give thousands per study and say
   little more.
@@ -350,4 +352,4 @@ same without any change to the gateway. That is the preferred way.
 1. **What receives the data?** Part B was built for a collector or an
    OTLP-capable system. A site with Prometheus alone needs a collector in
    between, or the `/metrics` endpoint above.
-2. **Are parts C and D wanted?** To be decided once the metrics are in use.
+2. **Is part D wanted?** To be decided once metrics and traces are in use.

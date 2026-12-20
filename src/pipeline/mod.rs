@@ -232,6 +232,7 @@ impl Pipeline {
 
     /// Encode what a hook emitted and hand it to the emitter.
     fn dispatch(&self, trigger: &str, c: Ctx, token: Option<&str>) {
+        let assoc_id = c.assoc_id;
         let mut batch = Vec::new();
         for mut ds in c.take_emitted() {
             match dataset::encode(&mut ds) {
@@ -240,7 +241,7 @@ impl Pipeline {
             }
         }
         if !batch.is_empty() {
-            self.emitter.submit(trigger, batch, token);
+            self.emitter.submit(trigger, assoc_id, batch, token);
         }
     }
 }
@@ -270,6 +271,8 @@ const EMIT_QUEUE_BYTES: usize = 64 << 20;
 
 struct Batch {
     trigger: String,
+    /// The association whose hook emitted it; none for `on_settled`.
+    assoc_id: Option<u64>,
     instances: Vec<InstanceData>,
     token: Option<String>,
     /// The batch's share of the queue budget, given back once it is stored.
@@ -305,13 +308,14 @@ impl Emitter {
     /// the script holds up the hook instead of filling memory. A batch larger
     /// than the budget waits until nothing else is queued. Blocks; call it
     /// from the hooks' blocking threads only.
-    fn submit(&self, trigger: &str, instances: Vec<InstanceData>, token: Option<&str>) {
+    fn submit(&self, trigger: &str, assoc_id: Option<u64>, instances: Vec<InstanceData>, token: Option<&str>) {
         match self {
             Emitter::Backend { tx, budget } => {
                 let len: u64 = instances.iter().map(|i| i.payload.len()).sum();
                 let held = budget.reserve_blocking(usize::try_from(len).unwrap_or(usize::MAX));
                 let _ = tx.send(Batch {
                     trigger: trigger.to_string(),
+                    assoc_id,
                     instances,
                     token: token.map(str::to_string),
                     _held: held,
@@ -332,7 +336,9 @@ async fn store(ae_title: &str, backend: &Backend, gateway: &GatewayState, batch:
     let started = Instant::now();
     let outcomes = backend.store_batch(&batch.instances, batch.token.as_deref()).await;
     if let Some(t) = gateway.perf.telemetry() {
-        t.background(Task::PipelineStore, started.elapsed(), outcomes.iter().all(Result::is_ok));
+        let mut about = vec![("dicom_gateway.instances", batch.instances.len() as i64)];
+        about.extend(batch.assoc_id.map(|id| ("dicom_gateway.association.id", id as i64)));
+        t.background(Task::PipelineStore, started.elapsed(), outcomes.iter().all(Result::is_ok), &about);
     }
     let mut audit = gateway.audit().map(|ctx| {
         let actor = Actor::pipeline(ae_title);
@@ -707,7 +713,7 @@ mod tests {
         let emitter = Emitter::to_backend_with_limit("TEST", backend, test_support::gateway(), limit);
         tokio::task::spawn_blocking(move || {
             for _ in 0..5 {
-                emitter.submit("t", vec![one.clone(), one.clone()], None);
+                emitter.submit("t", None, vec![one.clone(), one.clone()], None);
             }
         })
         .await

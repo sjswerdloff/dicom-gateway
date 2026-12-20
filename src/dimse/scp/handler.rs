@@ -511,6 +511,9 @@ where
         // whole message was in hand is receiving.
         let meter = OpMeter::started_at(started);
         meter.add_receive(meter.elapsed());
+        if let Some(kind) = msg.op_kind() {
+            guard.gateway_state().perf.trace(&meter, kind, None);
+        }
 
         match msg {
             AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
