@@ -14,6 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
@@ -124,6 +125,16 @@ pub async fn handle_connection(
         backend.label(),
     );
 
+    // dicom-ul's TLS sniff (`accept_tls`) loops forever, at a full core, when a
+    // plain connection ends before a whole PDU, and the process then ignores
+    // SIGTERM (#11). Hand it only a connection that has sent something: one that
+    // closes or stays silent past the idle timeout is dropped here.
+    let wait = config.frontend.scp.idle_timeout().unwrap_or(Duration::from_secs(300));
+    if !tokio::task::block_in_place(|| sends_first_byte(&socket, wait)) {
+        info!(peer = %peer, "Connection closed or silent before sending anything; dropped");
+        return Ok(());
+    }
+
     // Only the archive backend validates the presented JWT. In gateway mode the
     // token belongs to the backend target, so the association is accepted here
     // and the token relayed onward from what the access check recorded.
@@ -196,6 +207,61 @@ pub async fn handle_connection(
     let token = presented.jwt();
     let verified = presented.subject();
     run_association(assoc, peer, peer_ip, config, backend, pipelines, guard, admission, token, verified, &mut assoc_meter).await
+}
+
+/// Whether the peer sends at least one byte within `wait`. Peeks, so nothing is
+/// consumed. False when the peer closes first, stays silent, or the socket
+/// errors (#11). The socket's previous read timeout is restored.
+fn sends_first_byte(socket: &TcpStream, wait: Duration) -> bool {
+    let previous = socket.read_timeout().ok().flatten();
+    if socket.set_read_timeout(Some(wait)).is_err() {
+        return false;
+    }
+    let mut byte = [0u8; 1];
+    let sent = matches!(socket.peek(&mut byte), Ok(n) if n > 0);
+    let _ = socket.set_read_timeout(previous);
+    sent
+}
+
+#[cfg(test)]
+mod first_byte_tests {
+    use super::sends_first_byte;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    fn pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_peer_that_closes_without_sending_is_refused() {
+        let (client, server) = pair();
+        drop(client);
+        assert!(!sends_first_byte(&server, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn a_peer_that_sends_is_handed_on_and_nothing_is_consumed() {
+        let (mut client, server) = pair();
+        client.write_all(&[0x01, 0x00]).unwrap();
+        assert!(sends_first_byte(&server, Duration::from_secs(5)));
+        let mut buf = [0u8; 2];
+        assert_eq!(server.peek(&mut buf).unwrap(), 2, "the peek must not consume the PDU's first bytes");
+    }
+
+    #[test]
+    fn a_silent_peer_is_refused_after_the_wait_and_the_timeout_is_restored() {
+        let (_client, server) = pair();
+        server.set_read_timeout(Some(Duration::from_secs(7))).unwrap();
+        let started = Instant::now();
+        assert!(!sends_first_byte(&server, Duration::from_millis(200)));
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert_eq!(server.read_timeout().unwrap(), Some(Duration::from_secs(7)));
+    }
 }
 
 /// Record why an association from `peer_ip` was not established (plan 43):
@@ -986,7 +1052,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
             execute_cecho(&mut assoc, 1).unwrap(); // asserts STATUS_SUCCESS
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1033,7 +1099,7 @@ mod tests {
         let scu = std::thread::spawn(move || {
             let mut assoc = establish_association_echo(&scu_cfg(addr.port()), None).unwrap();
             execute_cecho(&mut assoc, 1).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
             (client_pool.available_permits(), client_peers.try_admit(ip).is_some())
         });
 
@@ -1083,7 +1149,7 @@ mod tests {
             let pc_id = find_study_root_pc(&assoc).unwrap();
             let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
             assert_eq!(results.len(), 2);
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1110,7 +1176,7 @@ mod tests {
             let mut assoc = establish_association(&scu_cfg(addr.port()), None).unwrap();
             let pc_id = find_study_root_pc(&assoc).unwrap();
             execute_cfind(&mut assoc, pc_id, 1, vec![]).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1211,7 +1277,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1253,7 +1319,7 @@ mod tests {
             for (i, sop) in ["1.2.3.4.5", "1.2.3.4.6"].into_iter().enumerate() {
                 execute_cstore(&mut assoc, pc_id, &sop_class, sop, dataset.clone().into(), i as u16 + 1, None).unwrap();
             }
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -1297,7 +1363,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
             execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let stream = tokio::task::spawn_blocking(move || listener.accept().unwrap().0)
@@ -2026,7 +2092,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).expect("context accepted");
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
         serve_one(listener, &config_accepting(&[PRIVATE_STORAGE], false), &backend).await;
@@ -2098,7 +2164,7 @@ mod tests {
             let pc_id = find_pc_for_abstract_syntax(&assoc, PRIVATE_STORAGE).unwrap();
             execute_cstore(&mut assoc, pc_id, PRIVATE_STORAGE, "1.2.3.4.5", private_instance_bytes().into(), 1, None)
                 .unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         serve_one(listener, &listed, &backend).await;
         scu.join().unwrap();
@@ -2213,7 +2279,7 @@ mod tests {
                 data: command_set(C_CANCEL_RQ, "", 7, false),
             }]}).unwrap();
             execute_cecho(&mut assoc, 2).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
         let (backend, _) = test_backend(true, vec![], false, vec![]);
         serve_one(listener, &test_config(), &backend).await;
@@ -2887,7 +2953,7 @@ mod pipeline_tests {
             let mut assoc = establish_association_cstore(&scu, &pairs, None).unwrap();
             let pc = find_pc_for_abstract_syntax(&assoc, CT).unwrap();
             execute_cstore(&mut assoc, pc, CT, "1.2.3.10", ct().into(), 1, None).unwrap();
-            assoc.release().unwrap();
+            crate::test_support::release_ok(assoc.release());
         });
 
         let store_calls = Arc::new(Mutex::new(Vec::new()));

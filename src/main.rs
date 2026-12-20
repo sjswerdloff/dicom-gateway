@@ -10,6 +10,8 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+#[cfg(test)]
+mod test_support;
 mod admin;
 mod app_state;
 mod archive_browser;
