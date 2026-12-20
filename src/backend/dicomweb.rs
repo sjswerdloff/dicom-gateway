@@ -770,7 +770,10 @@ mod tests {
         }
         let (dw, rows, _) = filed(&meter);
         assert!(dw.download_us >= 70_000, "slow body is download: {}", dw.download_us);
-        assert!(dw.server_us < 40_000, "server {}", dw.server_us);
+        // The 80 ms body delay is download, so the server phase stays smaller than it.
+        // Compared with the measured download, not a fixed 40 ms: a clamped host
+        // stretches the server phase too. Charging the delay to the server inverts this.
+        assert!(dw.server_us < dw.download_us, "server {} vs download {}", dw.server_us, dw.download_us);
         assert_eq!(rows.rows[0].path, "/studies/S1/series/SE1");
         assert_eq!(rows.rows[0].outcome, "ok");
 
@@ -792,7 +795,7 @@ mod tests {
         }
         let (dw, _, _) = filed(&meter);
         assert!(dw.server_us >= 70_000, "slow headers are server: {}", dw.server_us);
-        assert!(dw.download_us < 40_000, "download {}", dw.download_us);
+        assert!(dw.download_us < dw.server_us, "download {} vs server {}", dw.download_us, dw.server_us);
     }
 
     /// A 503 answered on the second attempt is one request with one retry and

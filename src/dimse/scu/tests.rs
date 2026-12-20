@@ -122,7 +122,7 @@ fn cecho_succeeds() {
 
     let mut assoc = establish_association_echo(&mock_cfg(addr.port()), None).expect("SCU echo assoc");
     execute_cecho(&mut assoc, 1).expect("C-ECHO");
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -250,7 +250,7 @@ fn cfind_returns_two_pending_datasets() {
     let pc_id = find_study_root_pc(&assoc).expect("C-FIND PC");
     let results = execute_cfind(&mut assoc, pc_id, 1, vec![]).expect("C-FIND");
     assert_eq!(results.len(), 2);
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -358,7 +358,7 @@ fn cfind_reads_packed_responses_on_an_explicit_context() {
         (0x0010, 0x0010, super::encode::encode_empty()),
     ]);
     let results = execute_cfind(&mut assoc, pc_id, 1, identifier).expect("C-FIND");
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     let query = scp.join().expect("SCP panic");
 
     assert_eq!(query_level(&query), "STUDY");
@@ -475,7 +475,7 @@ fn a_cfind_is_cancelled_once_it_has_its_page() {
     let mut exchange = FindExchange::default();
     let all = execute_cfind_with(&mut assoc, pc_id, 2, study_query(), None, &mut exchange).expect("second C-FIND");
     assert_eq!(all.len(), 1);
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -520,7 +520,7 @@ fn a_cfind_whose_cancel_is_ignored_still_returns_its_page() {
         .collect();
     assert_eq!(names, ["P^0", "P^1"]);
     assert!(exchange.cancel_unconfirmed, "an ignored cancel is not taken for a confirmed one");
-    assoc.release().expect("release: nothing left unread");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -569,7 +569,7 @@ fn an_identifier_beyond_the_acceptor_pdu_limit_goes_in_a_second_pdu() {
     ]);
     let results = execute_cfind(&mut assoc, pc_id, 1, identifier).expect("C-FIND");
     assert!(results.is_empty());
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -906,7 +906,7 @@ fn cstore_succeeds() {
     let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).expect("CT storage PC");
     execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.4.5", vec![0u8; 4].into(), 1, None)
         .expect("C-STORE");
-    assoc.release().expect("release");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
 }
 
@@ -957,7 +957,7 @@ fn cget_final_status(status: u16, failed: u16, with_identifier: bool) -> super::
     let pc_id = find_study_root_get_pc(&assoc).expect("C-GET PC");
     let outcome = super::cget::execute_cget_with(&mut assoc, pc_id, 1, vec![], &mut |_| true)
         .expect("a failure status is an outcome, not an error");
-    assoc.release().expect("release: nothing left unread");
+    crate::test_support::release_ok(assoc.release());
     scp.join().expect("SCP panic");
     outcome
 }
