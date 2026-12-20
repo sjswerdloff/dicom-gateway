@@ -101,7 +101,7 @@ All frontends reach the backends only through this trait (`src/backend.rs`). Eve
 
 `Backend` is an enum (`DicomWeb`, `Dimse`, `LocalArchive`, and `Test` under `cfg(test)`) whose arms forward to `src/backend/{dicomweb,dimse,archive}.rs`. `InstanceData` carries the payload as reference-counted `Bytes` plus SOP class/instance UID and transfer syntax. A byte-budgeted readahead (`backend/readahead.rs`) bounds how far a retrieve runs ahead of delivery.
 
-### Push pipeline (`src/push.rs`)
+### Push pipeline (`src/push.rs`, `src/push/dimse.rs`)
 
 `execute_push(backend, scopes, level, delivery, token, meter, on_progress)` drives one `retrieve` per scope and forwards every instance to a `PushDelivery` target. Both targets stream:
 
@@ -109,6 +109,8 @@ All frontends reach the backends only through this trait (`src/backend.rs`). Eve
 |---|---|
 | `StowRs` | Each instance is POSTed as soon as it arrives from the retrieve channel |
 | `DimseCStore` | SOP classes for negotiation come from `list_sop_classes` (falling back to the standard storage list). The association opens only once the first instance arrives, so an empty retrieve opens nothing, and up to `associations` parallel C-STORE associations open while instances queue up (`[frontend.scp] cmove_associations`) |
+
+`push/dimse.rs` holds the C-STORE side: the instance stream, the pool of associations and the exchange.
 
 Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve as a failure, while C-MOVE treats it as a success (PS3.4 C.4-2).
 

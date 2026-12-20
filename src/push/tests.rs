@@ -19,6 +19,7 @@ use crate::dimse::{EXPLICIT_VR_LE, IMPLICIT_VR_LE, STORAGE_SOP_CLASSES};
 use crate::tui::state::{GatewayConfig, GatewayState};
 
 use super::*;
+use super::dimse::negotiate_sop_pairs;
 
 const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 
