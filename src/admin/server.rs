@@ -352,7 +352,6 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/paths", get(super::config_routes::get_paths))
         .route("/assets/config.js", get(config_js))
         .route("/assets/clients.js", get(clients_js))
-        .route("/assets/style.css", get(style_css))
         .route("/health", get(health))
         .route("/api/hello", get(api_hello))
         .route("/api/snapshot", get(api_snapshot))
@@ -374,6 +373,9 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download));
     let router = APP_MODULES.iter().fold(router, |router, &(name, source)| {
         router.route(&format!("/assets/{name}"), get(move || app_module(source)))
+    });
+    let router = STYLESHEETS.iter().fold(router, |router, &(name, source)| {
+        router.route(&format!("/assets/{name}"), get(move || stylesheet(source)))
     });
     let router = if state.opts.allow_token_api {
         use super::token_routes::{delete_token, get_token, put_token};
@@ -718,11 +720,17 @@ async fn clients_js() -> impl IntoResponse {
     )
 }
 
-async fn style_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("assets/style.css"),
-    )
+/// The admin pages' stylesheets, in the order every page links them: rules of
+/// equal weight in a later file win. A page may leave one out, never reorder.
+const STYLESHEETS: &[(&str, &str)] = &[
+    ("style.css", include_str!("assets/style.css")),
+    ("forms.css", include_str!("assets/forms.css")),
+    ("main.css", include_str!("assets/main.css")),
+    ("pages.css", include_str!("assets/pages.css")),
+];
+
+async fn stylesheet(source: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], source)
 }
 
 /// Liveness, plus which run of the process is answering.
@@ -1198,6 +1206,43 @@ mod tests {
         }
         let served: std::collections::BTreeSet<_> = super::APP_MODULES.iter().map(|(n, _)| n.to_string()).collect();
         assert_eq!(seen, served, "a module is served but never imported, or the other way round");
+    }
+
+    /// Every page links the stylesheets it uses in the order of `STYLESHEETS`,
+    /// each of them is served, and none is served that no page links.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_page_links_the_stylesheets_in_order() {
+        let pages = [
+            ("index.html", include_str!("assets/index.html")),
+            ("login.html", include_str!("assets/login.html")),
+            ("audit.html", include_str!("assets/audit.html")),
+            ("patients.html", include_str!("assets/patients.html")),
+            ("config_page.rs", include_str!("config_page.rs")),
+            ("clients_page.rs", include_str!("clients_page.rs")),
+        ];
+        let order: Vec<&str> = super::STYLESHEETS.iter().map(|(n, _)| *n).collect();
+        let mut linked = std::collections::BTreeSet::new();
+        for (page, html) in pages {
+            let sheets: Vec<&str> = html
+                .split(r#"<link rel="stylesheet" href="assets/"#)
+                .skip(1)
+                .map(|rest| rest.split('"').next().unwrap())
+                .collect();
+            assert!(!sheets.is_empty(), "{page} links no stylesheet");
+            let positions: Vec<usize> = sheets
+                .iter()
+                .map(|s| order.iter().position(|o| o == s).unwrap_or_else(|| panic!("{page}: {s} is not served")))
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "{page} links {sheets:?}, out of order");
+            linked.extend(sheets);
+        }
+        assert_eq!(linked, order.iter().copied().collect(), "a stylesheet is served but no page links it");
+
+        let addr = serve(gateway(), Vec::new()).await;
+        for name in order {
+            let (status, _) = request(addr, "GET", &format!("/assets/{name}"), None, "").await;
+            assert_eq!(status, 200, "assets/{name}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

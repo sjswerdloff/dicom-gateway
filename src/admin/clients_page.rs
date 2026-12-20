@@ -579,6 +579,8 @@ fn page(body: &str, title_name: &str, heading: &str) -> String {
 <title>{heading} — {title_name} — DICOM Gateway</title>
 <meta name="application-name" content="{title_name}">
 <link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/forms.css">
+<link rel="stylesheet" href="assets/pages.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
