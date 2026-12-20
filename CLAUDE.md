@@ -121,17 +121,20 @@ Web UI
   its own function instead of extending a long `match` or form.
 - Look for an existing helper before writing one. Share logic when a fix to one copy
   would be missed in the other; leave small, harmless repetition alone.
-- `app.js` is one scope: a second function with the same name silently replaces the
-  first. Search before naming one.
+- The admin page's script is ES modules: `app.js` wires up what `assets/*.js` export.
+  A new module needs its entry in `APP_MODULES` (`admin/server.rs`). The other pages'
+  scripts are still one scope each, where a second function with the same name
+  silently replaces the first.
 - **Don't run `cargo fmt`.** The code isn't rustfmt-formatted, so it would rewrite the
   whole repository. Match the surrounding style.
 - New Rust files start with the licence header, then a `//!` comment saying what the
   module is for. Comments explain why, not what.
 - Use tags from `dicom_dictionary_std::tags`. Missing or malformed attributes from
   outside are handled, never a panic.
-- **A new config key** touches its section in `config/` (with a default that keeps old files
-  valid), `config/validate.rs`, `config/paths.rs` if it is a path, `config_edit/draft.rs` (`from_config` and `apply`),
-  `admin/form.rs` (`sections` and `apply`) and `doc/manual/03_configuration_reference.md`.
+- **A new config key** touches its section in `config/` (with a default that keeps old
+  files valid), `config/validate.rs`, `config/paths.rs` if it is a path,
+  `config_edit/draft/` (`read.rs` and `write.rs`), `admin/form.rs` (`sections` and
+  `apply`) and `doc/manual/03_configuration_reference.md`.
   A key missing from one direction is silently lost on save. `[observe]` and `[admin]`
   are deliberately not editable from the browser.
 - Non-standard extensions are off by default, archive-only and named as non-standard.

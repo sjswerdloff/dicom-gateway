@@ -350,7 +350,6 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/probe/{kind}", post(super::config_routes::post_probe))
         .route("/api/probe/{kind}/trust", post(super::config_routes::post_trust))
         .route("/api/paths", get(super::config_routes::get_paths))
-        .route("/assets/app.js", get(app_js))
         .route("/assets/config.js", get(config_js))
         .route("/assets/clients.js", get(clients_js))
         .route("/assets/style.css", get(style_css))
@@ -373,6 +372,9 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/log-files", get(super::log_file_routes::api_log_files))
         .route("/api/log-files/{name}", get(super::log_file_routes::api_log_file_page))
         .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download));
+    let router = APP_MODULES.iter().fold(router, |router, &(name, source)| {
+        router.route(&format!("/assets/{name}"), get(move || app_module(source)))
+    });
     let router = if state.opts.allow_token_api {
         use super::token_routes::{delete_token, get_token, put_token};
         router.route("/api/backend/auth-token", get(get_token).put(put_token).delete(delete_token))
@@ -681,11 +683,25 @@ pub(super) fn attr_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn app_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("assets/app.js"),
-    )
+/// The main page's script: `app.js` and the ES modules it imports, served from
+/// `assets/` so the relative imports between them resolve behind any path prefix.
+const APP_MODULES: &[(&str, &str)] = &[
+    ("app.js", include_str!("assets/app.js")),
+    ("common.js", include_str!("assets/common.js")),
+    ("live.js", include_str!("assets/live.js")),
+    ("assocs.js", include_str!("assets/assocs.js")),
+    ("logs.js", include_str!("assets/logs.js")),
+    ("subscriptions.js", include_str!("assets/subscriptions.js")),
+    ("perf.js", include_str!("assets/perf.js")),
+    ("perf_clients.js", include_str!("assets/perf_clients.js")),
+    ("perf_slow.js", include_str!("assets/perf_slow.js")),
+    ("perf_chart.js", include_str!("assets/perf_chart.js")),
+    ("sop_classes.js", include_str!("assets/sop_classes.js")),
+    ("tabs.js", include_str!("assets/tabs.js")),
+];
+
+async fn app_module(source: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], source)
 }
 
 async fn config_js() -> impl IntoResponse {
@@ -1159,6 +1175,29 @@ mod tests {
         assert_eq!(super::to_root("/config"), "");
         assert_eq!(super::to_root("/x/y"), "../");
         assert_eq!(super::to_root("/x/y/z"), "../../");
+    }
+
+    /// Every module `app.js` imports, directly or not, is served from `assets/`:
+    /// one left out of `APP_MODULES` stops the whole page from loading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_imported_module_is_served() {
+        let addr = serve(gateway(), Vec::new()).await;
+        let mut todo = vec!["app.js".to_string()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let (status, body) = request(addr, "GET", &format!("/assets/{name}"), None, "").await;
+            assert_eq!(status, 200, "assets/{name}");
+            for line in body.lines() {
+                if let Some(rest) = line.split(" from './").nth(1) {
+                    todo.push(rest.trim_end_matches("';").to_string());
+                }
+            }
+        }
+        let served: std::collections::BTreeSet<_> = super::APP_MODULES.iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(seen, served, "a module is served but never imported, or the other way round");
     }
 
     #[tokio::test(flavor = "multi_thread")]
