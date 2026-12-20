@@ -561,10 +561,23 @@ impl OpMeter {
         let mut open = self.0.delivery_open.0.lock().unwrap_or_else(PoisonError::into_inner);
         open.0 -= 1;
         if open.0 == 0 {
-            let covered = micros(self.elapsed()).saturating_sub(open.1);
-            let read = self.0.streamed_us.load(Ordering::Relaxed).saturating_sub(open.2);
-            self.0.delivery_us.fetch_add(covered.saturating_sub(read), Ordering::Relaxed);
+            self.0.delivery_us.fetch_add(self.covered_since(*open), Ordering::Relaxed);
         }
+    }
+
+    /// Delivery time since the first of the deliveries in `open` began.
+    fn covered_since(&self, (_, since_us, streamed_before): (u32, u64, u64)) -> u64 {
+        let read = self.0.streamed_us.load(Ordering::Relaxed).saturating_sub(streamed_before);
+        micros(self.elapsed()).saturating_sub(since_us).saturating_sub(read)
+    }
+
+    /// Delivery time so far, with that of deliveries still open. A C-MOVE can
+    /// end while an extra association still waits for a destination that takes
+    /// one at a time; left out, all the sending it overlaps would be missing.
+    fn delivery_total(&self) -> u64 {
+        let open = self.0.delivery_open.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let running = if open.0 > 0 { self.covered_since(*open) } else { 0 };
+        self.0.delivery_us.load(Ordering::Relaxed) + running
     }
 
     /// The response was cut short after its status had gone out — a WADO-RS
@@ -3055,7 +3068,7 @@ impl PerfRecorder {
             total_us: micros(meter.elapsed()),
             receive_us: m.receive_us.load(Ordering::Relaxed),
             backend_us: m.backend_us.load(Ordering::Relaxed),
-            delivery_us: m.delivery_us.load(Ordering::Relaxed),
+            delivery_us: meter.delivery_total(),
             script_us: m.scripted.load(Ordering::Relaxed).then(|| m.script_us.load(Ordering::Relaxed)),
             first_us: (first_us != UNSET).then_some(first_us),
             instances: m.instances.load(Ordering::Relaxed),
@@ -3367,6 +3380,23 @@ mod tests {
             sequential + SLACK_US >= one_after_the_other,
             "deliveries one after the other add up to {one_after_the_other} µs: {sequential} µs"
         );
+    }
+
+    /// An operation that ends while a delivery is still open counts it up to
+    /// then, with the finished ones it overlaps.
+    #[test]
+    fn a_delivery_still_open_at_the_end_is_counted() {
+        let perf = PerfRecorder::new();
+        let meter = OpMeter::start();
+        let waiting = meter.open_delivery();
+        let sent = meter.delivery(|| sleep_ms(60));
+        perf.record_op(&meter, done(OpKind::CMove, Outcome::Success));
+        sleep_ms(30);
+        drop(waiting);
+
+        let op = perf.report(0, 0, 0).ops.remove(0);
+        assert!(op.delivery_us >= sent && op.delivery_us <= op.total_us, "{} of {} µs", op.delivery_us, op.total_us);
+        assert!(op.gateway_us <= SLACK_US, "the sending is not the gateway's own time: {} µs", op.gateway_us);
     }
 
     /// Parallel retrieve associations count the wall time their phases cover,
