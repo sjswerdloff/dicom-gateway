@@ -35,8 +35,8 @@ to follow, duplicated logic, unclear ownership of state, missing tests.
   across tokens, patient data in logs or telemetry, whole studies held in memory,
   blocking calls on async workers, file and index order in the archive.
 - The same feature in all frontend and backend combinations, or a clear refusal.
-- Code shared by the library and the gateway binary (`config.rs`, `auth.rs`,
-  `backend/tls.rs`) using modules only one of them has.
+- Code shared by the library and the gateway binary (`config.rs` with
+  `config/`, `auth.rs`, `backend/tls.rs`) using modules only one of them has.
 - Config keys handled in every place `CLAUDE.md` lists.
 - Upgrades: old config files, existing archives and a tray of another version still work.
 

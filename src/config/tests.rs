@@ -1,4 +1,7 @@
+use super::log::parse_size;
+use super::validate::is_valid_uid;
 use super::*;
+use std::path::PathBuf;
 
 fn parse(toml: &str) -> Config {
     toml::from_str(toml).expect("TOML parse failed")

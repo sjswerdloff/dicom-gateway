@@ -32,16 +32,17 @@ DIMSE, local archive) only through `BackendTrait` / the `Backend` enum.
   `src/snapshot.rs`.
 - `src/admin/`: admin UI. `src/archive_browser/`: archive browser, on its own port.
   Both serve plain HTML, CSS and JS from `assets/`, without a build step.
-- `src/config.rs`: typed configuration and `validate`. `src/config_edit/`: editing a
-  config file without losing comments, shared by the admin UI and the tray.
+- `src/config.rs`, `src/config/`: typed configuration, one file per section, and
+  `validate`. `src/config_edit/`: editing a config file without losing comments, shared
+  by the admin UI and the tray.
 - `src/audit/`: ATNA audit trail and repository. `src/bin/service_gui/`: the tray.
 - `doc/`: manual, arc42, conformance statement (`dcs`), threat analysis (`stride`),
   `openapi.yaml`. `src/doc/plan-NN-*.md`: implementation plans.
 
-**Library or binary?** `src/lib.rs` holds what the tray also needs. `config.rs`,
-`auth.rs` and `backend/tls.rs` are compiled into **both** the library and the gateway
+**Library or binary?** `src/lib.rs` holds what the tray also needs. `config.rs`
+(with `config/`), `auth.rs` and `backend/tls.rs` are compiled into **both** the library and the gateway
 binary, so `crate::config::Config` and `dicom_gateway::config::Config` are different
-types there. Those three files may only use modules that exist in both crates. The
+types there. Those files may only use modules that exist in both crates. The
 rest of the library is reached from the gateway binary as `dicom_gateway::…`; don't
 declare it again with `mod` in `main.rs`.
 
@@ -128,8 +129,8 @@ Web UI
   module is for. Comments explain why, not what.
 - Use tags from `dicom_dictionary_std::tags`. Missing or malformed attributes from
   outside are handled, never a panic.
-- **A new config key** touches `config.rs` (with a default that keeps old files valid,
-  and `validate`), `config_edit/draft.rs` (`from_config` and `apply`),
+- **A new config key** touches its section in `config/` (with a default that keeps old files
+  valid), `config/validate.rs`, `config/paths.rs` if it is a path, `config_edit/draft.rs` (`from_config` and `apply`),
   `admin/form.rs` (`sections` and `apply`) and `doc/manual/03_configuration_reference.md`.
   A key missing from one direction is silently lost on save. `[observe]` and `[admin]`
   are deliberately not editable from the browser.
