@@ -3227,7 +3227,8 @@ function fmtDateTime(unixMs) {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function uidCell(uid) {
+/** A table's UID column: the UID alone, its name having a column of its own. */
+function plainUidCell(uid) {
   const td = el('td', 'uid', uid);
   td.title = uid;
   return td;
@@ -3265,7 +3266,7 @@ function renderSopClasses(report) {
     document.getElementById('sop-learned-count').textContent = report.learned.length;
     fillRows(document.getElementById('sop-learned'), 7, report.learned, 'none learned', (entry) => {
       const tr = el('tr');
-      tr.appendChild(uidCell(entry.uid));
+      tr.appendChild(plainUidCell(entry.uid));
       tr.appendChild(sopNameCell(entry.name));
       tr.appendChild(el('td', null, fmtDateTime(entry.first_learned_unix * 1000)));
       tr.appendChild(el('td', null, fmtDateTime(entry.last_needed_unix * 1000)));
@@ -3284,7 +3285,7 @@ function renderSopClasses(report) {
     fillRows(document.getElementById('sop-recoveries'), 6, report.recoveries, 'no recoveries since start', (r) => {
       const tr = el('tr');
       tr.appendChild(el('td', null, fmtDateTime(r.unix_ms)));
-      tr.appendChild(uidCell(r.scope_uid));
+      tr.appendChild(plainUidCell(r.scope_uid));
       tr.appendChild(numCell(r.missing));
       tr.appendChild(el('td', null, r.unproposed_classes.map((c) => c.name || c.uid).join(', ')));
       tr.appendChild(numCell(r.recovered));
@@ -3299,7 +3300,7 @@ function renderSopClasses(report) {
       const tr = el('tr');
       tr.appendChild(el('td', null, orDash(r.peer_aet)));
       tr.appendChild(el('td', null, r.peer_addr));
-      tr.appendChild(uidCell(r.sop_class_uid));
+      tr.appendChild(plainUidCell(r.sop_class_uid));
       tr.appendChild(sopNameCell(r.name));
       tr.appendChild(numCell(r.times));
       tr.appendChild(el('td', null, fmtDateTime(r.last_seen_unix_ms)));
@@ -3310,7 +3311,7 @@ function renderSopClasses(report) {
     fillRows(document.getElementById('sop-not-offered'), 5, report.not_offered, 'none since start', (r) => {
       const tr = el('tr');
       tr.appendChild(el('td', null, orDash(r.peer_aet)));
-      tr.appendChild(uidCell(r.sop_class_uid));
+      tr.appendChild(plainUidCell(r.sop_class_uid));
       tr.appendChild(sopNameCell(r.name));
       tr.appendChild(numCell(r.instances));
       tr.appendChild(el('td', null, fmtDateTime(r.last_seen_unix_ms)));
