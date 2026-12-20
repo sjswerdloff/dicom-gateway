@@ -79,6 +79,14 @@ Plan 43 (arc42 ADR-26) adds an ATNA audit trail. With `[atna.audit]`, every audi
 - **Duplicates.** Delivery is at least once: after a broken connection, an ARR may receive a message twice.
 - **Switching it off** is a configuration change any admin session can make; it is recorded as a Software Configuration alert before the restart ([§8](08_findings_management.md#admin-ui-the-audit-repository)).
 
+### Metrics export
+
+With `[otel]` (off by default, arc42 ADR-28) the gateway sends metrics to an OpenTelemetry collector.
+
+- **Content:** counts, durations and byte totals with labels from closed sets, plus the host name, instance name and version. No patient data, UIDs or addresses. With `peer_label`, calling AE titles too (`I19`). The figures still reveal how busy a site is, so use `https` beyond the local network; nothing enforces it, and `[atna] enforce` does not cover it because no patient data is sent.
+- **`headers`** usually hold a token and are a secret in `config.toml` like the others above. They are never logged, and redirects are not followed, so they reach only the configured host.
+- **Availability:** a slow or missing collector delays only a shutdown, by at most 3 seconds. With `peer_label`, a caller inventing AE titles adds time series; the SDK's limit per metric caps the memory this takes (`D1`).
+
 ### Service installation
 
 On **Windows**, `service install --scope system` (`src/service_ctl/windows.rs`, `src/service.rs`) registers the gateway with `account_name: None`, which Windows interprets as **LocalSystem**, and refuses `--user`. LocalSystem is the most-privileged local account on the host. A code-execution vulnerability in the gateway process — for example in the `dicom-ul` PDU reader ([§3](03_findings_dimse.md)) or the DICOM JSON parser ([§4](04_findings_dicomweb.md)) — would run as SYSTEM. Supporting `NetworkService` or a dedicated low-privilege account would need the installer to set the account and the ACLs on the deployment folder.

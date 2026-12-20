@@ -92,7 +92,7 @@ async fn limit_concurrency(
 ) -> Response {
     // Non-blocking: queueing here would just relocate the overload.
     let Ok(_permit) = Arc::clone(&limits.global).try_acquire_owned() else {
-        warn!(uri = %request.uri(), "DICOMWeb request rejected: global concurrency limit reached");
+        warn!(uri = %crate::redact::uri(request.uri()), "DICOMWeb request rejected: global concurrency limit reached");
         return overloaded("Gateway busy: too many concurrent requests
 ");
     };
@@ -107,7 +107,7 @@ async fn limit_concurrency(
                 warn!(
                     client = %addr.ip(),
                     cap_now = per_client.current_cap_for(addr.ip()),
-                    uri = %request.uri(),
+                    uri = %crate::redact::uri(request.uri()),
                     "DICOMWeb request rejected: per-client concurrency limit reached"
                 );
                 return overloaded("Gateway busy: too many concurrent requests from this client
@@ -314,7 +314,7 @@ pub fn build_router(
     let router = router.layer(middleware::from_fn_with_state(request_log, request_log::record_request));
 
     router
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(crate::redact::request_span::<axum::body::Body>))
         .with_state(state)
 }
 

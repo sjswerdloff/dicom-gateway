@@ -42,6 +42,7 @@ use dicom_gateway::snapshot::{
 use futures_util::{Stream, StreamExt};
 
 use crate::backend::InstanceId;
+use crate::telemetry::{Instruments, Operation};
 
 /// Recent operations kept per client for the table and the chart, so a busy
 /// client cannot push a quiet one's operations out.
@@ -1147,23 +1148,6 @@ impl UploadState {
     }
 }
 
-/// The query string as a row shows it: values of parameters outside the
-/// frontend request log's allow-list are left out, so a patient's name in a
-/// QIDO-RS query shows as the parameter name only.
-fn redacted_query(query: &[(String, String)]) -> String {
-    query
-        .iter()
-        .map(|(name, value)| {
-            if crate::dicomweb::server::request_log::query_value_shown(name) {
-                format!("{name}={value}")
-            } else {
-                name.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn truncated(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut end = max;
@@ -1268,7 +1252,7 @@ impl BackendRequest {
         let mut path = if path.is_empty() { "/".to_string() } else { path.to_string() };
         if !query.is_empty() {
             path.push('?');
-            path.push_str(&redacted_query(query));
+            path.push_str(&crate::redact::query_pairs(query));
         }
         p.row.method = method;
         p.row.path = truncated(path, MAX_PATH);
@@ -2853,6 +2837,31 @@ fn summarise<'a>(
         .collect()
 }
 
+/// Export one finished operation and its backend requests.
+fn export_op(to: &Instruments, record: &OpRecord, samples: &[RequestSample], retries: u64) {
+    to.operation(&Operation {
+        operation: record.kind.id(),
+        backend: record.via,
+        outcome: record.outcome.id(),
+        // Elsewhere `peer` is an address or a destination.
+        calling_aet: record.assoc_id.map(|_| record.peer.as_str()),
+        total_us: record.total_us,
+        phases_us: [
+            ("receive", record.receive_us),
+            ("backend", record.backend_us),
+            ("delivery", record.delivery_us),
+            ("script", record.script_us.unwrap_or(0)),
+            ("gateway", record.gateway_us()),
+        ],
+        instances: record.instances,
+        bytes: record.bytes,
+        retries,
+    });
+    for sample in samples {
+        to.backend_request(sample.kind.id(), sample.outcome.id(), sample.total_us);
+    }
+}
+
 // In-memory store of finished measurements. One short lock per finished
 /// operation or association; nothing on the path of work still in flight.
 pub struct PerfRecorder {
@@ -2865,6 +2874,8 @@ pub struct PerfRecorder {
     inner: Mutex<Inner>,
     /// The backend's retrieve cache, reported with the aggregates.
     retrieve_cache: std::sync::OnceLock<std::sync::Weak<crate::backend::RetrieveCache>>,
+    /// Where measurements are exported to as well, when `[otel]` is on.
+    telemetry: std::sync::OnceLock<Instruments>,
 }
 
 impl Default for PerfRecorder {
@@ -2881,12 +2892,24 @@ impl PerfRecorder {
             excluded_in_config: std::array::from_fn(|_| AtomicBool::new(false)),
             inner: Mutex::new(Inner::new(0)),
             retrieve_cache: std::sync::OnceLock::new(),
+            telemetry: std::sync::OnceLock::new(),
         }
     }
 
     /// Report `cache`'s state with every report from now on.
     pub fn watch_retrieve_cache(&self, cache: &Arc<crate::backend::RetrieveCache>) {
         let _ = self.retrieve_cache.set(Arc::downgrade(cache));
+    }
+
+    /// Feed `instruments` with every measurement from now on.
+    pub fn export_to(&self, instruments: Instruments) {
+        let _ = self.telemetry.set(instruments);
+    }
+
+    /// The exported metrics, for work that is not an operation; `None` when
+    /// nothing is exported.
+    pub fn telemetry(&self) -> Option<&Instruments> {
+        self.telemetry.get()
     }
 
     /// Apply `[performance] exclude` at startup. Returns the entries that name
@@ -2979,6 +3002,9 @@ impl PerfRecorder {
             requests,
             rows_evicted: false,
         };
+        if let Some(t) = self.telemetry.get() {
+            export_op(t, &record, &log.samples, m.retries.load(Ordering::Relaxed));
+        }
         self.push_op(record, &log.samples, who);
     }
 
@@ -3044,6 +3070,9 @@ impl PerfRecorder {
     }
 
     fn record_assoc(&self, mut record: AssocRecord) {
+        if let Some(t) = self.telemetry.get() {
+            t.association(record.outbound.map(AssocPurpose::id), record.outcome.id(), record.total_us);
+        }
         let minute = self.minute();
         let mut inner = self.lock();
         record.seq = inner.next_assoc_seq;
@@ -3162,25 +3191,44 @@ impl PerfRecorder {
 
 #[cfg(test)]
 mod tests {
+    /// Sleeps for `ms` and returns how long the sleep really took, in µs. These tests
+    /// use sleeps as stand-in work and assert against the measured durations, not
+    /// the nominal ones: macOS stretches short sleeps of a QoS-clamped process
+    /// (a launchd service, a CI runner) by 25-40 ms, which made nominal bounds fail
+    /// there while the accounting itself was right.
+    fn sleep_ms(ms: u64) -> u64 {
+        let started = std::time::Instant::now();
+        std::thread::sleep(std::time::Duration::from_millis(ms));
+        elapsed_us(started)
+    }
+
+    fn elapsed_us(started: std::time::Instant) -> u64 {
+        u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX)
+    }
+
+    /// How far the meter's own clock may differ from the test's around the same work.
+    const SLACK_US: u64 = 5_000;
     /// A read of a file-backed instance made while it is being sent counts as
     /// file work and backend time, and is left out of the delivery around it.
     #[tokio::test]
     async fn streamed_reads_count_as_backend_and_file_not_delivery() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::archive() }).await;
         let backend_before = meter.0.backend_us.load(Relaxed);
-        meter.delivery(|| {
-            phases.streamed_read(|| std::thread::sleep(Duration::from_millis(30)));
-            std::thread::sleep(Duration::from_millis(10));
-        });
+        let (read, rest) = meter.delivery(|| (phases.streamed_read(|| sleep_ms(30)), sleep_ms(10)));
         let file = meter.phase_total(super::Phase::File);
         let backend = meter.0.backend_us.load(Relaxed) - backend_before;
         let delivery = meter.0.delivery_us.load(Relaxed);
-        assert!(file >= 30_000 && backend >= 30_000, "file {file} µs, backend {backend} µs");
-        assert!((10_000..25_000).contains(&delivery), "delivery {delivery} µs must leave the read out");
+        assert!(
+            file + SLACK_US >= read && backend + SLACK_US >= read,
+            "file {file} µs, backend {backend} µs; the read took {read} µs"
+        );
+        assert!(
+            delivery.abs_diff(rest) <= SLACK_US,
+            "delivery {delivery} µs must leave the {read} µs read out (the rest took {rest} µs)"
+        );
     }
 
     /// File work running several at once counts the wall time it covers, not
@@ -3188,26 +3236,31 @@ mod tests {
     /// wait they are part of. Work one after the other still adds up.
     #[tokio::test]
     async fn overlapping_file_work_counts_the_wall_time_it_covers() {
-        use std::time::Duration;
-
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::archive() }).await;
-        std::thread::scope(|s| {
-            for _ in 0..4 {
-                let phases = phases.clone();
-                s.spawn(move || phases.file(|| std::thread::sleep(Duration::from_millis(40))));
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let reads: Vec<_> = (0..4)
+                .map(|_| {
+                    let phases = phases.clone();
+                    s.spawn(move || phases.file(|| sleep_ms(40)))
+                })
+                .collect();
+            reads.into_iter().map(|r| r.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.phase_total(super::Phase::File);
         assert!(
-            (40_000..120_000).contains(&overlapped),
-            "four overlapping 40 ms reads cover ~40 ms, not 160: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "four overlapping reads cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
-        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
-        phases.file(|| std::thread::sleep(Duration::from_millis(40)));
+        let one_after_the_other = phases.file(|| sleep_ms(40)) + phases.file(|| sleep_ms(40));
         let sequential = meter.phase_total(super::Phase::File) - overlapped;
-        assert!(sequential >= 80_000, "reads one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "reads one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// C-STOREs sent over parallel associations count the wall time they
@@ -3216,24 +3269,26 @@ mod tests {
     #[test]
     fn overlapping_deliveries_count_the_wall_time_they_cover() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
-        std::thread::scope(|s| {
-            for _ in 0..2 {
-                s.spawn(|| meter.delivery(|| std::thread::sleep(Duration::from_millis(60))));
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let sends: Vec<_> = (0..2).map(|_| s.spawn(|| meter.delivery(|| sleep_ms(60)))).collect();
+            sends.into_iter().map(|d| d.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.0.delivery_us.load(Relaxed);
         assert!(
-            (60_000..110_000).contains(&overlapped),
-            "two overlapping 60 ms deliveries cover ~60 ms, not 120: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "two overlapping deliveries cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
-        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
-        meter.delivery(|| std::thread::sleep(Duration::from_millis(30)));
+        let one_after_the_other = meter.delivery(|| sleep_ms(30)) + meter.delivery(|| sleep_ms(30));
         let sequential = meter.0.delivery_us.load(Relaxed) - overlapped;
-        assert!(sequential >= 60_000, "deliveries one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "deliveries one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// Parallel retrieve associations count the wall time their phases cover,
@@ -3241,32 +3296,39 @@ mod tests {
     /// backend wait it is part of. Associations one after the other add up.
     #[tokio::test]
     async fn overlapping_dimse_associations_count_the_wall_time_they_cover() {
-        use std::time::Duration;
-
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
-        std::thread::scope(|s| {
-            for _ in 0..3 {
-                let req = phases.request(super::RequestKind::CGet);
-                s.spawn(move || {
-                    let _driving = req.driver().enter();
-                    super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
-                });
-            }
+        let started = std::time::Instant::now();
+        let longest = std::thread::scope(|s| {
+            let handshakes: Vec<_> = (0..3)
+                .map(|_| {
+                    let req = phases.request(super::RequestKind::CGet);
+                    s.spawn(move || {
+                        let _driving = req.driver().enter();
+                        super::dimse::associating(|| sleep_ms(40))
+                    })
+                })
+                .collect();
+            handshakes.into_iter().map(|h| h.join().unwrap()).max().unwrap()
         });
+        let span = elapsed_us(started);
         let overlapped = meter.phase_total(super::Phase::Associate);
         assert!(
-            (40_000..110_000).contains(&overlapped),
-            "three overlapping 40 ms handshakes cover ~40 ms, not 120: {overlapped} µs"
+            overlapped + SLACK_US >= longest && overlapped <= span + SLACK_US,
+            "three overlapping handshakes cover the wall time ({longest}..{span} µs), not the sum: {overlapped} µs"
         );
 
+        let mut one_after_the_other = 0;
         for _ in 0..2 {
             let req = phases.request(super::RequestKind::CGet);
             let _driving = req.driver().enter();
-            super::dimse::associating(|| std::thread::sleep(Duration::from_millis(40)));
+            one_after_the_other += super::dimse::associating(|| sleep_ms(40));
         }
         let sequential = meter.phase_total(super::Phase::Associate) - overlapped;
-        assert!(sequential >= 80_000, "handshakes one after the other add up: {sequential} µs");
+        assert!(
+            sequential + SLACK_US >= one_after_the_other,
+            "handshakes one after the other add up to {one_after_the_other} µs: {sequential} µs"
+        );
     }
 
     /// The wait for the peer's first response and the bandwidth after it are
@@ -3277,29 +3339,30 @@ mod tests {
     #[tokio::test]
     async fn a_slow_consumer_is_delivery_not_stream() {
         use std::sync::atomic::Ordering::Relaxed;
-        use std::time::Duration;
 
         let meter = super::OpMeter::start();
         let phases = meter.backend(async { super::BackendPhases::dimse() }).await;
         let mut req = phases.request(super::RequestKind::CGet);
-        {
+        let (mut receives, mut consumed) = (0, 0);
+        let thinking = {
             let _driving = req.driver().enter();
             super::dimse::requested();
             // The PACS thinks for 30 ms, then sends two instances of 10 ms
             // each; the consumer takes 50 ms over each of them.
-            super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(30)));
+            let thinking = super::dimse::receiving(|| sleep_ms(30));
             for _ in 0..2 {
-                super::dimse::receiving(|| std::thread::sleep(Duration::from_millis(10)));
+                receives += super::dimse::receiving(|| sleep_ms(10));
                 super::dimse::received(4096);
-                meter.delivery(|| std::thread::sleep(Duration::from_millis(50)));
+                consumed += meter.delivery(|| sleep_ms(50));
             }
-        }
+            thinking
+        };
         let wait = meter.phase_total(super::Phase::Wait);
         let stream = meter.phase_total(super::Phase::Stream);
         let delivery = meter.0.delivery_us.load(Relaxed);
-        assert!((30_000..45_000).contains(&wait), "the PACS thinking is the wait: {wait} µs");
-        assert!((20_000..40_000).contains(&stream), "only the receives are stream: {stream} µs");
-        assert!(delivery >= 100_000, "the consumer's time is delivery: {delivery} µs");
+        assert!(wait.abs_diff(thinking) <= SLACK_US, "the PACS thinking ({thinking} µs) is the wait: {wait} µs");
+        assert!(stream.abs_diff(receives) <= SLACK_US, "only the receives ({receives} µs) are stream: {stream} µs");
+        assert!(delivery + SLACK_US >= consumed, "the consumer's time ({consumed} µs) is delivery: {delivery} µs");
 
         // The row carries the first response and the bytes the drive reported.
         req.complete();
@@ -3401,10 +3464,12 @@ mod tests {
     #[test]
     fn script_time_is_its_own_phase_and_averaged_over_scripted_operations() {
         let perf = PerfRecorder::new();
+        let before_meter = std::time::Instant::now();
         let meter = OpMeter::start();
         meter.add_backend(Duration::from_millis(2));
         meter.script(|| std::thread::sleep(Duration::from_millis(5)));
         perf.record_op(&meter, done(OpKind::CStore, Outcome::Success));
+        let wall = elapsed_us(before_meter);
         perf.record_op(&OpMeter::start(), done(OpKind::CStore, Outcome::Success));
 
         let report = perf.report(0, 0, 0);
@@ -3412,7 +3477,17 @@ mod tests {
         assert_eq!((scripted.len(), plain.len()), (1, 1));
         let script = scripted[0].script_us.unwrap();
         assert!(script >= 5000, "script {script}");
-        assert!(scripted[0].gateway_us < 1000, "script time is not gateway time: {}", scripted[0].gateway_us);
+        // Gateway time is what is left of the operation after the phases. A host that
+        // preempts the test between statements lengthens that remainder by tens of
+        // ms, so it is bounded by the wall time the test itself saw outside the
+        // script and backend phases, not by a fixed 1 ms. Counting the script as
+        // gateway time would put 5+ ms above that bound.
+        let outside = wall.saturating_sub(script).saturating_sub(scripted[0].backend_us);
+        assert!(
+            scripted[0].gateway_us <= outside + 1000,
+            "script time is not gateway time: gateway {} µs, wall outside script and backend {outside} µs",
+            scripted[0].gateway_us
+        );
         let stats = &report.op_summary[0].total;
         assert!(stats.mean_script_us.unwrap() >= 5000, "averaged over the scripted operation only");
     }
@@ -3669,6 +3744,8 @@ mod tests {
     #[tokio::test]
     async fn archive_phases_are_timed_only_inside_a_backend_call() {
         let perf = PerfRecorder::new();
+        // The 4 ms sleep, as it really took: a QoS-clamped host stretches it by tens of ms.
+        let woke_us = std::sync::atomic::AtomicU64::new(0);
 
         let meter = OpMeter::start();
         meter
@@ -3688,7 +3765,9 @@ mod tests {
         meter
             .backend(async {
                 BackendPhases::archive().handoff();
+                let started = std::time::Instant::now();
                 tokio::time::sleep(Duration::from_millis(4)).await;
+                woke_us.store(elapsed_us(started), std::sync::atomic::Ordering::Relaxed);
             })
             .await;
         perf.record_op(&meter, done(OpKind::WadoInstance, Outcome::Success));
@@ -3702,9 +3781,15 @@ mod tests {
         let archive = report.ops[0].archive.as_ref().expect("phases recorded");
         assert!(archive.db_us >= 2000, "db {}", archive.db_us);
         assert!(archive.file_us >= 40_000, "file {}", archive.file_us);
+        // Pickup covers at least the slow wake as it was measured. It also takes in the
+        // time the operation's task needs to be polled again, which a clamped host
+        // stretches by tens of ms, so the upper bound is the file work as measured:
+        // pickup that swallowed the 40 ms of file work would reach `file_us`.
+        let woke = woke_us.load(std::sync::atomic::Ordering::Relaxed);
         assert!(
-            (4000..40_000).contains(&archive.resume_us),
-            "pickup covers the slow wake only, not the file work: {}",
+            archive.resume_us + SLACK_US >= woke && archive.resume_us < archive.file_us,
+            "pickup covers the slow wake ({woke} µs) only, not the file work ({} µs): {}",
+            archive.file_us,
             archive.resume_us
         );
         assert!(
@@ -3811,15 +3896,36 @@ mod tests {
     /// of the backend wait around them.
     #[tokio::test]
     async fn overlapping_requests_count_each_phase_once() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        // What each request's sleeps really took, as (longest, sum) per phase: a clamped
+        // host stretches them, and the three requests no longer line up exactly.
+        let (server_max, server_sum, download_max, download_sum) =
+            (AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0));
         let perf = PerfRecorder::new();
         let meter = OpMeter::start();
         meter
             .backend(async {
                 let download = || async {
                     let mut request = BackendRequest::current(RequestKind::Wado);
-                    request.attempt(tokio::time::sleep(Duration::from_millis(10))).await;
+                    request
+                        .attempt(async {
+                            let t = std::time::Instant::now();
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                            let us = elapsed_us(t);
+                            server_max.fetch_max(us, Relaxed);
+                            server_sum.fetch_add(us, Relaxed);
+                        })
+                        .await;
                     request.responded(200);
-                    request.download(tokio::time::sleep(Duration::from_millis(60))).await;
+                    request
+                        .download(async {
+                            let t = std::time::Instant::now();
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let us = elapsed_us(t);
+                            download_max.fetch_max(us, Relaxed);
+                            download_sum.fetch_add(us, Relaxed);
+                        })
+                        .await;
                     request.received(1000);
                     request.complete();
                 };
@@ -3830,10 +3936,25 @@ mod tests {
 
         let op = &perf.report(0, 0, 0).ops[0];
         let dw = op.dicomweb.as_ref().expect("DICOMweb phases recorded");
-        assert!((60_000..150_000).contains(&dw.download_us), "three overlapping 60 ms downloads: {}", dw.download_us);
-        assert!((10_000..50_000).contains(&dw.server_us), "server {}", dw.server_us);
+        // Each phase covers the union of the overlapping sleeps: at least the longest one,
+        // and, counted once rather than per request, less than all three added up.
+        let (server_max, server_sum) = (server_max.load(Relaxed), server_sum.load(Relaxed));
+        let (download_max, download_sum) = (download_max.load(Relaxed), download_sum.load(Relaxed));
+        assert!(
+            dw.download_us + SLACK_US >= download_max && dw.download_us < download_sum,
+            "three overlapping downloads: {} µs; longest {download_max} µs, sum {download_sum} µs",
+            dw.download_us
+        );
+        assert!(
+            dw.server_us + SLACK_US >= server_max && dw.server_us < server_sum,
+            "server {} µs; longest {server_max} µs, sum {server_sum} µs",
+            dw.server_us
+        );
         assert_eq!((dw.requests, dw.bytes_in, dw.retries), (3, 3000, 0));
-        assert!(op.backend_us >= dw.download_us + dw.server_us);
+        // Server and download of different requests may overlap when the host wakes
+        // them unevenly, so the backend wait is checked against the larger phase
+        // plus what is left of the other.
+        assert!(op.backend_us + SLACK_US >= dw.download_us.max(dw.server_us));
         assert_eq!(op.request_rows, 3);
         assert!(op.archive.is_none());
     }
@@ -3986,25 +4107,43 @@ mod tests {
 
     #[tokio::test]
     async fn an_upload_is_timed_apart_from_the_server() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        use std::sync::Arc;
+
+        /// Sleeps and returns how long it really took, in µs. A QoS-clamped host
+        /// stretches short sleeps by tens of ms, so the assertions below compare
+        /// against what was actually slept, not the nominal 20 and 30 ms.
+        async fn timed_sleep(ms: u64) -> u64 {
+            let started = std::time::Instant::now();
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            elapsed_us(started)
+        }
+
+        let slept_upload = Arc::new(AtomicU64::new(0));
+        let slept_server = Arc::new(AtomicU64::new(0));
         let perf = PerfRecorder::new();
         let meter = OpMeter::start();
         meter
             .backend(async {
                 let mut request = BackendRequest::current(RequestKind::Stow);
+                let upload_clock = slept_upload.clone();
                 let chunks = futures_util::stream::iter([
                     Ok::<Bytes, std::io::Error>(Bytes::from_static(b"12345")),
                     Ok(Bytes::from_static(b"678")),
                 ])
-                .then(|chunk| async {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    chunk
+                .then(move |chunk| {
+                    let upload_clock = upload_clock.clone();
+                    async move {
+                        upload_clock.fetch_add(timed_sleep(20).await, Relaxed);
+                        chunk
+                    }
                 });
                 let mut body = std::pin::pin!(request.upload(chunks));
                 request
                     .uploading(async {
                         while body.next().await.is_some() {}
                         // The server thinking once it has the whole body.
-                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        slept_server.fetch_add(timed_sleep(30).await, Relaxed);
                     })
                     .await;
                 ok(&mut request);
@@ -4014,22 +4153,21 @@ mod tests {
 
         let op = &perf.report(0, 0, 0).ops[0];
         let dw = op.dicomweb.as_ref().unwrap();
-        assert!((40_000..70_000).contains(&dw.upload_us), "upload {}", dw.upload_us);
-        assert!((30_000..60_000).contains(&dw.server_us), "server {}", dw.server_us);
+        let (upload, server) = (slept_upload.load(Relaxed), slept_server.load(Relaxed));
+        assert!(
+            dw.upload_us.abs_diff(upload) <= SLACK_US,
+            "upload {} µs, slept {upload} µs",
+            dw.upload_us
+        );
+        assert!(
+            dw.server_us.abs_diff(server) <= SLACK_US,
+            "server {} µs, slept {server} µs",
+            dw.server_us
+        );
         assert_eq!(dw.bytes_out, 8);
         let row = &perf.op_requests(op.seq, 0).unwrap().rows[0];
         assert_eq!(row.bytes_out, 8);
         assert!(row.uploaded_us.unwrap() < row.headers_us.unwrap());
-    }
-
-    #[test]
-    fn query_values_are_redacted() {
-        let query = [
-            ("00100010".to_string(), "Doe^John".to_string()),
-            ("limit".to_string(), "10".to_string()),
-            ("includefield".to_string(), "00081030".to_string()),
-        ];
-        assert_eq!(redacted_query(&query), "00100010&limit=10&includefield=00081030");
     }
 
     #[test]

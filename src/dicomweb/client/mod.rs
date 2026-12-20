@@ -26,8 +26,11 @@ use crate::config::DicomWebConfig;
 use crate::error::GatewayError;
 
 /// A request that got no response. A timeout is the server being slow (504 at
-/// the frontend); anything else is reported as the server failing.
+/// the frontend); anything else is reported as the server failing. The URL
+/// `reqwest` names in its message is left out: a QIDO-RS one can carry a
+/// patient's name, and the message is logged and sent to the client.
 fn request_failed(what: &str, e: reqwest::Error) -> anyhow::Error {
+    let e = e.without_url();
     if e.is_timeout() {
         GatewayError::BackendTimeout(format!("{what} request: {e}")).into()
     } else {
@@ -63,7 +66,7 @@ fn check_status(what: &str, resp: &reqwest::Response) -> anyhow::Result<()> {
         return Ok(());
     }
     if status == StatusCode::SERVICE_UNAVAILABLE || status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(GatewayError::BackendBusy(format!("{what} {} returned status {status}", resp.url())).into());
+        return Err(GatewayError::BackendBusy(format!("{what} {} returned status {status}", crate::redact::url(resp.url()))).into());
     }
     Err(anyhow!("{what} returned status {status}"))
 }

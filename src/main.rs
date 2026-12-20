@@ -10,6 +10,8 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+#[cfg(test)]
+mod test_support;
 mod admin;
 mod app_state;
 mod archive_browser;
@@ -29,6 +31,8 @@ mod perf;
 mod pipeline;
 mod render;
 mod push;
+mod redact;
+mod telemetry;
 mod tui;
 mod observe;
 mod service_ctl;
@@ -201,6 +205,9 @@ fn main() -> Result<()> {
             // so a file replaced while they start is seen as a change.
             let cert_baseline = cert_watch::Baseline::take(&config, &config_path);
 
+            // Also before the runtime: its HTTP client is a blocking one.
+            let telemetry = telemetry::start(&config, &config_path, &gateway);
+
             // Create channels before the runtime so the TUI thread can be
             // joined after block_on returns (guaranteeing terminal cleanup).
             let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -298,6 +305,10 @@ fn main() -> Result<()> {
             // potentially exec()/exit() on restart (which skip Drop entirely).
             if let Some(store) = gateway_for_shutdown.archive_store.get() {
                 store.checkpoint();
+            }
+
+            if let Some(telemetry) = telemetry {
+                telemetry.stop(telemetry::STOP_LIMIT);
             }
 
             if restart_requested.load(Ordering::SeqCst) {
