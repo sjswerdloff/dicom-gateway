@@ -52,6 +52,7 @@ enum Part {
     AuditSender,
     DicomWebBackend,
     FhirPush,
+    Telemetry,
 }
 
 impl Part {
@@ -64,6 +65,7 @@ impl Part {
             Part::AuditSender => "audit sender ([atna.audit])",
             Part::DicomWebBackend => "DICOMweb backend",
             Part::FhirPush => "FHIR push",
+            Part::Telemetry => "metrics export ([otel])",
         }
     }
 }
@@ -115,6 +117,9 @@ fn parts(config: &Config) -> Vec<Part> {
     }
     if web && config.fhir.as_ref().is_some_and(|f| f.mode == FhirMode::Remote) {
         parts.push(Part::FhirPush);
+    }
+    if config.telemetry().is_some() {
+        parts.push(Part::Telemetry);
     }
     parts
 }
@@ -203,6 +208,10 @@ fn files(config: &Config, part: Part) -> Vec<File> {
             ));
             found
         }
+        Part::Telemetry => {
+            let Some(otel) = config.telemetry() else { return Vec::new() };
+            vec![file(&otel.tls_ca_cert, Pem::Certificates, "[otel] tls_ca_cert")]
+        }
     };
     found.into_iter().flatten().collect()
 }
@@ -250,6 +259,9 @@ fn build(config: &Config, config_path: &Path, part: Part) -> Result<()> {
             Some(fhir) => crate::fhir::backend_push::build_http_client(fhir).map(drop),
             None => Ok(()),
         },
+        // `check_pem` above is all its CA can fail on. The client itself is a
+        // blocking one, which must not be built on the watcher's runtime.
+        Part::Telemetry => Ok(()),
     }
 }
 
@@ -329,6 +341,16 @@ impl Baseline {
             info!(cert = %cert.display(), not_after = %validity.not_after, "New frontend certificate");
         }
     }
+}
+
+/// When the frontend certificate this configuration serves expires, in seconds
+/// since the unix epoch; `None` without one.
+pub(crate) fn frontend_expiry(config: &Config) -> Option<i64> {
+    let cert = config.frontend.tls_cert.as_ref().filter(|p| watched_files(config).contains(p))?;
+    let pem = std::fs::read(cert).ok()?;
+    let der = rustls_pemfile::certs(&mut pem.as_slice()).next()?.ok()?;
+    let (_, parsed) = x509_parser::parse_x509_certificate(der.as_ref()).ok()?;
+    Some(parsed.validity().not_after.timestamp())
 }
 
 /// What to do with a read of the files.
@@ -665,6 +687,17 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("Invalid client certificate"), "{err:#}");
+    }
+
+    #[test]
+    fn collector_ca_is_watched_and_frontend_expiry_is_read() {
+        let inst = Instance::new("[otel]\nendpoint = \"https://c:4318\"\ntls_ca_cert = \"otel-ca.pem\"\n");
+        let config = inst.config();
+        let files: Vec<_> = files(&config, Part::Telemetry).into_iter().map(|f| f.path).collect();
+        assert_eq!(files, vec![inst.path("otel-ca.pem")]);
+        assert!(parts(&config).contains(&Part::Telemetry));
+        inst.write("cert.pem", &cert_for(&key()));
+        assert!(frontend_expiry(&config).is_some_and(|t| t > 0));
     }
 
     #[test]

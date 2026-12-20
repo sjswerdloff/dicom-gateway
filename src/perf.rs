@@ -42,6 +42,7 @@ use dicom_gateway::snapshot::{
 use futures_util::{Stream, StreamExt};
 
 use crate::backend::InstanceId;
+use crate::telemetry::{Instruments, Operation};
 
 /// Recent operations kept per client for the table and the chart, so a busy
 /// client cannot push a quiet one's operations out.
@@ -1147,23 +1148,6 @@ impl UploadState {
     }
 }
 
-/// The query string as a row shows it: values of parameters outside the
-/// frontend request log's allow-list are left out, so a patient's name in a
-/// QIDO-RS query shows as the parameter name only.
-fn redacted_query(query: &[(String, String)]) -> String {
-    query
-        .iter()
-        .map(|(name, value)| {
-            if crate::dicomweb::server::request_log::query_value_shown(name) {
-                format!("{name}={value}")
-            } else {
-                name.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 fn truncated(mut s: String, max: usize) -> String {
     if s.len() > max {
         let mut end = max;
@@ -1268,7 +1252,7 @@ impl BackendRequest {
         let mut path = if path.is_empty() { "/".to_string() } else { path.to_string() };
         if !query.is_empty() {
             path.push('?');
-            path.push_str(&redacted_query(query));
+            path.push_str(&crate::redact::query_pairs(query));
         }
         p.row.method = method;
         p.row.path = truncated(path, MAX_PATH);
@@ -2853,6 +2837,31 @@ fn summarise<'a>(
         .collect()
 }
 
+/// Export one finished operation and its backend requests.
+fn export_op(to: &Instruments, record: &OpRecord, samples: &[RequestSample], retries: u64) {
+    to.operation(&Operation {
+        operation: record.kind.id(),
+        backend: record.via,
+        outcome: record.outcome.id(),
+        // Elsewhere `peer` is an address or a destination.
+        calling_aet: record.assoc_id.map(|_| record.peer.as_str()),
+        total_us: record.total_us,
+        phases_us: [
+            ("receive", record.receive_us),
+            ("backend", record.backend_us),
+            ("delivery", record.delivery_us),
+            ("script", record.script_us.unwrap_or(0)),
+            ("gateway", record.gateway_us()),
+        ],
+        instances: record.instances,
+        bytes: record.bytes,
+        retries,
+    });
+    for sample in samples {
+        to.backend_request(sample.kind.id(), sample.outcome.id(), sample.total_us);
+    }
+}
+
 // In-memory store of finished measurements. One short lock per finished
 /// operation or association; nothing on the path of work still in flight.
 pub struct PerfRecorder {
@@ -2865,6 +2874,8 @@ pub struct PerfRecorder {
     inner: Mutex<Inner>,
     /// The backend's retrieve cache, reported with the aggregates.
     retrieve_cache: std::sync::OnceLock<std::sync::Weak<crate::backend::RetrieveCache>>,
+    /// Where measurements are exported to as well, when `[otel]` is on.
+    telemetry: std::sync::OnceLock<Instruments>,
 }
 
 impl Default for PerfRecorder {
@@ -2881,12 +2892,24 @@ impl PerfRecorder {
             excluded_in_config: std::array::from_fn(|_| AtomicBool::new(false)),
             inner: Mutex::new(Inner::new(0)),
             retrieve_cache: std::sync::OnceLock::new(),
+            telemetry: std::sync::OnceLock::new(),
         }
     }
 
     /// Report `cache`'s state with every report from now on.
     pub fn watch_retrieve_cache(&self, cache: &Arc<crate::backend::RetrieveCache>) {
         let _ = self.retrieve_cache.set(Arc::downgrade(cache));
+    }
+
+    /// Feed `instruments` with every measurement from now on.
+    pub fn export_to(&self, instruments: Instruments) {
+        let _ = self.telemetry.set(instruments);
+    }
+
+    /// The exported metrics, for work that is not an operation; `None` when
+    /// nothing is exported.
+    pub fn telemetry(&self) -> Option<&Instruments> {
+        self.telemetry.get()
     }
 
     /// Apply `[performance] exclude` at startup. Returns the entries that name
@@ -2979,6 +3002,9 @@ impl PerfRecorder {
             requests,
             rows_evicted: false,
         };
+        if let Some(t) = self.telemetry.get() {
+            export_op(t, &record, &log.samples, m.retries.load(Ordering::Relaxed));
+        }
         self.push_op(record, &log.samples, who);
     }
 
@@ -3044,6 +3070,9 @@ impl PerfRecorder {
     }
 
     fn record_assoc(&self, mut record: AssocRecord) {
+        if let Some(t) = self.telemetry.get() {
+            t.association(record.outbound.map(AssocPurpose::id), record.outcome.id(), record.total_us);
+        }
         let minute = self.minute();
         let mut inner = self.lock();
         record.seq = inner.next_assoc_seq;
@@ -4020,16 +4049,6 @@ mod tests {
         let row = &perf.op_requests(op.seq, 0).unwrap().rows[0];
         assert_eq!(row.bytes_out, 8);
         assert!(row.uploaded_us.unwrap() < row.headers_us.unwrap());
-    }
-
-    #[test]
-    fn query_values_are_redacted() {
-        let query = [
-            ("00100010".to_string(), "Doe^John".to_string()),
-            ("limit".to_string(), "10".to_string()),
-            ("includefield".to_string(), "00081030".to_string()),
-        ];
-        assert_eq!(redacted_query(&query), "00100010&limit=10&includefield=00081030");
     }
 
     #[test]

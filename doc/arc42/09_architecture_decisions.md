@@ -412,3 +412,19 @@ Renewed certificates take the same path (plan 49). A second watcher hashes the T
 - The database is patient data at rest (patient IDs, names, query contents), with its own backup and access needs (STRIDE §8).
 - Part A alone is not an ARR in IHE terms: it receives no ITI-20. Part B adds the syslog receiver (`src/audit/repo/receive.rs`, TLS with client certificates and UDP), whose messages take the same ingest path with the sender's address and certificate subject as origin. Its records are written by a second writer task; the store's single writer connection, under a lock, keeps the chain in order between the two.
 - Pruning and a broken chain are recorded as Audit Log Used and as a Use of Restricted Function alert, until the right PS3.15 codes are checked (plan 44 open decision 1).
+
+## ADR-28: Metrics from the performance recorder, over OTLP
+
+**Context:** The admin UI, the TUI and the tray show one instance at a time and forget their measurements at a restart. Sites want history, several instances side by side and alerts, in the monitoring system they already have. Plan 50.
+
+**Decision:**
+- **OTLP over HTTP with protobuf**, through the OpenTelemetry SDK. gRPC would add `tonic`; HTTP uses the `reqwest` already in the tree.
+- **The existing `PerfRecorder` is the source**, not spans from `#[instrument]`. Much of the work crosses blocking threads, where a current span is lost and the `OpMeter` is not. The exported numbers are those of the Performance tab.
+- **Labels from closed sets only.** UIDs, addresses, paths and error texts are never exported, and the calling AE title only when asked for.
+- **Best effort.** Recording adds to counters in memory, and a thread of the SDK sends them. An unusable `[otel]` section costs the metrics, not the start.
+
+**Consequences:**
+- Switching an operation off in the Performance tab also stops its export.
+- The exporter uses a blocking HTTP client, which must be created and dropped outside the Tokio runtime. Both entry points (`main.rs`, `service.rs`) therefore start it before the runtime and stop it after.
+- Operation ids, outcomes and metric names are an interface: renaming one breaks dashboards.
+- The audit trail stays on its own path (ADR-26), which does not lose messages while the receiver is away.

@@ -32,7 +32,7 @@ Recording is worth switching off for kinds that would otherwise flood the list. 
 exclude = ["changes"]   # the default: the changes feed is polled continuously
 ```
 
-Valid ids: `c_echo`, `c_find`, `c_get`, `c_move`, `c_store`, `qido_studies`, `qido_series`, `qido_instances`, `wado_study`, `wado_series`, `wado_instance`, `wado_metadata`, `wado_bulkdata`, `wado_frames`, `stow`, `delete`, `send_rs`, `changes`, `fhir`. An unknown id is logged as a warning at startup and ignored. A kind listed here is marked *off in config* in the menu. A DIMSE operation that is not recorded still counts towards its association's **Ops**.
+Valid ids: `c_echo`, `c_find`, `c_get`, `c_move`, `c_store`, `qido_studies`, `qido_series`, `qido_instances`, `wado_study`, `wado_series`, `wado_instance`, `wado_metadata`, `wado_bulkdata`, `wado_frames`, `stow`, `delete`, `send_rs`, `changes`, `fhir`. An unknown id is logged as a warning at startup and ignored. A kind listed here is marked *off in config* in the menu. Operations that are not recorded are also missing from the [exported metrics](06_operations.md#monitoring), whichever way they were switched off. A DIMSE operation that is not recorded still counts towards its association's **Ops**.
 
 ---
 

@@ -384,6 +384,47 @@ Returns `200 OK` with a JSON status object when the backend is reachable, or `50
 
 ---
 
+## Monitoring
+
+With an [`[otel]`](03_configuration_reference.md#otel--metrics-export) section the gateway sends its metrics to an OpenTelemetry collector, which passes them on to a monitoring system such as Prometheus with Grafana:
+
+```toml
+[otel]
+endpoint = "http://collector.example.org:4318"
+```
+
+| Metric | Type | Labels | |
+|---|---|---|---|
+| `dicom_gateway.operation.duration` | histogram, s | `operation`, `backend`, `outcome` | Operations served. Its count is the number of operations |
+| `dicom_gateway.operation.phase.time` | counter, s | `operation`, `backend`, `phase` | Where their time went: `receive`, `backend`, `delivery`, `script`, `gateway` |
+| `dicom_gateway.operation.instances` | counter | `operation`, `backend` | Instances moved |
+| `dicom_gateway.operation.io` | counter, bytes | `operation`, `backend` | Dataset bytes moved |
+| `dicom_gateway.association.duration` | histogram, s | `direction`, `outcome`, `purpose` | DIMSE associations that ended; `purpose` only on those the gateway opened |
+| `dicom_gateway.backend.request.duration` | histogram, s | `request`, `outcome` | Requests to a DICOMweb or DIMSE backend |
+| `dicom_gateway.backend.request.retries` | counter | `operation` | Of those, sent again |
+| `dicom_gateway.background.duration` | histogram, s | `task`, `outcome` | `fhir_push`, `fhir_notification`, `pipeline_store` |
+| `dicom_gateway.background.dropped` | counter | `task` | Events a FHIR task fell too far behind to handle |
+| `dicom_gateway.associations.active` | gauge | — | Inbound associations open now |
+| `dicom_gateway.requests.active` | gauge | `kind` | HTTP requests and backend calls under way now |
+| `dicom_gateway.certificate.expiry` | gauge, s | — | Time until the frontend certificate expires |
+| `dicom_gateway.audit.dropped` | counter | — | Audit events lost; only with an audit trail configured |
+
+Operation ids and outcomes are those of the [Performance tab](07_performance_tab.md). Operations not recorded there, like the changes feed by default, are not exported either.
+
+Each instance is told apart by `service.instance.id` (the configuration file name without `.toml`), `host.name` and `dicom_gateway.instance.name` (its `name`). The metrics hold no patient data, UIDs or addresses, and AE titles only with `peer_label`.
+
+Worth an alert:
+
+- The share of `outcome="failure"` in the operations or in the backend requests rises.
+- Associations end with `limit_reached` or `refused`.
+- `background.duration` counts failures, or `background.dropped` or `audit.dropped` grows.
+- `certificate.expiry` falls below two weeks.
+- An instance sends nothing for several intervals.
+
+Counters start at zero after every restart; the usual rate functions allow for that. While the collector is unreachable, exports are not kept: the totals of the next successful one include everything since the start. The log says once when the collector stops taking metrics and once when it takes them again. On shutdown the gateway waits at most 3 seconds for the last export.
+
+---
+
 ## Rotating the backend token
 
 Where the backend's `auth_token` comes from an issuer that expires it, have a rotator push each new token to `PUT /api/backend/auth-token` on the admin listener (`[admin] allow_token_api = true`). The token takes effect with the next request, with no restart. See [Rotating the token at runtime](04_authentication.md#rotating-the-token-at-runtime) for the API.
