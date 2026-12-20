@@ -15,7 +15,7 @@ The TUI shows:
 
 The TUI refreshes every 2 seconds. Press `Ctrl-C` to stop the gateway.
 
-> _**[Screenshot needed]** — TUI: active associations panel with a running C-MOVE operation and transfer counters._
+1[TUI](images\gateway_tui.png)
 
 ---
 
@@ -138,7 +138,7 @@ The tray's per-instance **Certificate** menu creates a self-signed certificate a
 
 The dialog is filled in from the configuration: the common name is the instance name, and the listener's bind address is added to `localhost`, `127.0.0.1` and `::1` as a subject alternative name unless it is a wildcard. The certificate is valid for ten years from today. The files go next to the `.toml` and are referenced relative to it. On Linux the key is readable by its owner only.
 
-The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. On Linux a running instance restarts itself to pick the change up; on Windows, restart it from the tray.
+The configuration is saved through the same code as the browser form, so comments survive, the old file is kept as `.toml.bak`, and a result the gateway would refuse to start with is not written. In that case the certificate files are removed again, or put back if the dialog replaced existing ones. The dialog asks before it overwrites existing files. A running instance restarts itself to pick the change up.
 
 **Issue from the gateway CA** (frontend only) signs the certificate with the instance's gateway CA instead, and creates the CA if there is none yet. The pair is written to `pki/<instance>/server.pem` and `server.key`, the same files the Clients page's **Issue server certificate** writes. Clients onboarded on the Clients page trust `ca.pem`, so they need nothing new when this certificate is renewed. The option is ticked by default once the CA exists. See [Onboarding clients](09_clients.md#server-certificate-from-the-gateway-ca).
 
@@ -307,6 +307,17 @@ dicom-gateway.exe uninstall  # remove the service
 
 Alternatively use `services.msc` or PowerShell's `Start-Service` / `Stop-Service`.
 
+### Automatic restarts
+
+An instance restarts itself, without anyone controlling the service, when
+
+- its configuration file changes: a save in the browser or the tray, or an edit by hand, and
+- a certificate file it read at startup is replaced by a usable one, typically by a service that renews it. See [Renewing certificates](05_tls.md#renewing-certificates).
+
+On Linux the process replaces itself and keeps its PID, so systemd sees no restart. On Windows the service stops with exit code 3 and the SCM starts it again.
+
+A restart ends admin sessions and interrupts running DIMSE associations and HTTP requests. Senders that retry, as most modalities and PACS do, deliver after the restart. Schedule certificate renewals for quiet hours if interruptions matter.
+
 ---
 
 ## Audit trail
@@ -370,6 +381,47 @@ GET http://localhost:8080/dicomweb/health
 ```
 
 Returns `200 OK` with a JSON status object when the backend is reachable, or `503 Service Unavailable` when the backend echo fails. Useful for load-balancer health probes.
+
+---
+
+## Monitoring
+
+With an [`[otel]`](03_configuration_reference.md#otel--metrics-export) section the gateway sends its metrics to an OpenTelemetry collector, which passes them on to a monitoring system such as Prometheus with Grafana:
+
+```toml
+[otel]
+endpoint = "http://collector.example.org:4318"
+```
+
+| Metric | Type | Labels | |
+|---|---|---|---|
+| `dicom_gateway.operation.duration` | histogram, s | `operation`, `backend`, `outcome` | Operations served. Its count is the number of operations |
+| `dicom_gateway.operation.phase.time` | counter, s | `operation`, `backend`, `phase` | Where their time went: `receive`, `backend`, `delivery`, `script`, `gateway` |
+| `dicom_gateway.operation.instances` | counter | `operation`, `backend` | Instances moved |
+| `dicom_gateway.operation.io` | counter, bytes | `operation`, `backend` | Dataset bytes moved |
+| `dicom_gateway.association.duration` | histogram, s | `direction`, `outcome`, `purpose` | DIMSE associations that ended; `purpose` only on those the gateway opened |
+| `dicom_gateway.backend.request.duration` | histogram, s | `request`, `outcome` | Requests to a DICOMweb or DIMSE backend |
+| `dicom_gateway.backend.request.retries` | counter | `operation` | Of those, sent again |
+| `dicom_gateway.background.duration` | histogram, s | `task`, `outcome` | `fhir_push`, `fhir_notification`, `pipeline_store` |
+| `dicom_gateway.background.dropped` | counter | `task` | Events a FHIR task fell too far behind to handle |
+| `dicom_gateway.associations.active` | gauge | — | Inbound associations open now |
+| `dicom_gateway.requests.active` | gauge | `kind` | HTTP requests and backend calls under way now |
+| `dicom_gateway.certificate.expiry` | gauge, s | — | Time until the frontend certificate expires |
+| `dicom_gateway.audit.dropped` | counter | — | Audit events lost; only with an audit trail configured |
+
+Operation ids and outcomes are those of the [Performance tab](07_performance_tab.md). Operations not recorded there, like the changes feed by default, are not exported either.
+
+Each instance is told apart by `service.instance.id` (the configuration file name without `.toml`), `host.name` and `dicom_gateway.instance.name` (its `name`). The metrics hold no patient data, UIDs or addresses, and AE titles only with `peer_label`.
+
+Worth an alert:
+
+- The share of `outcome="failure"` in the operations or in the backend requests rises.
+- Associations end with `limit_reached` or `refused`.
+- `background.duration` counts failures, or `background.dropped` or `audit.dropped` grows.
+- `certificate.expiry` falls below two weeks.
+- An instance sends nothing for several intervals.
+
+Counters start at zero after every restart; the usual rate functions allow for that. While the collector is unreachable, exports are not kept: the totals of the next successful one include everything since the start. The log says once when the collector stops taking metrics and once when it takes them again. On shutdown the gateway waits at most 3 seconds for the last export.
 
 ---
 

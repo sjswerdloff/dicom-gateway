@@ -30,6 +30,7 @@ use crate::{
     archive::CfindFilters,
     backend::{tls, Backend},
     config::{FhirConfig, FhirOAuthConfig},
+    telemetry::Task,
     tui::state::SubscriptionEvent,
 };
 use super::{
@@ -62,6 +63,28 @@ const EXPIRY_MARGIN: Duration = Duration::from_secs(30);
 
 // ── Push client ───────────────────────────────────────────────────────────────
 
+/// The push client's HTTP client, pinned to the configured CAs and carrying
+/// the client certificate. An error here is what [`FhirPushClient::new`]
+/// falls back from; the certificate watcher (plan 49) refuses on it instead.
+pub fn build_http_client(cfg: &FhirConfig) -> anyhow::Result<reqwest::Client> {
+    // Collect all CA cert paths the push client needs to trust: FHIR
+    // endpoint + (optional) OAuth token endpoint. The pinning verifier
+    // accepts any matching cert in the chain, so unioning is safe even
+    // when both files contain distinct self-signed CAs.
+    let mut ca_paths: Vec<&std::path::Path> = Vec::new();
+    if let Some(p) = cfg.tls_ca_cert.as_deref() {
+        ca_paths.push(p);
+    }
+    if let Some(p) = cfg.oauth.as_ref().and_then(|o| o.tls_ca_cert.as_deref()) {
+        ca_paths.push(p);
+    }
+    tls::build_reqwest_client_multi_pin(
+        &ca_paths,
+        cfg.tls_client_cert.as_deref(),
+        cfg.tls_client_key.as_deref(),
+    )
+}
+
 struct FhirPushClient {
     endpoint: String,
     oauth: Option<FhirOAuthConfig>,
@@ -71,23 +94,7 @@ struct FhirPushClient {
 
 impl FhirPushClient {
     fn new(cfg: &FhirConfig) -> Self {
-        // Collect all CA cert paths the push client needs to trust: FHIR
-        // endpoint + (optional) OAuth token endpoint. The pinning verifier
-        // accepts any matching cert in the chain, so unioning is safe even
-        // when both files contain distinct self-signed CAs.
-        let mut ca_paths: Vec<&std::path::Path> = Vec::new();
-        if let Some(p) = cfg.tls_ca_cert.as_deref() {
-            ca_paths.push(p);
-        }
-        if let Some(p) = cfg.oauth.as_ref().and_then(|o| o.tls_ca_cert.as_deref()) {
-            ca_paths.push(p);
-        }
-
-        let http = match tls::build_reqwest_client_multi_pin(
-            &ca_paths,
-            cfg.tls_client_cert.as_deref(),
-            cfg.tls_client_key.as_deref(),
-        ) {
+        let http = match build_http_client(cfg) {
             Ok(c) => c,
             Err(e) => {
                 warn!(
@@ -180,22 +187,23 @@ impl FhirPushClient {
             "{}/Patient?identifier=urn:dicom:patient-id|{}",
             self.base_url(), patient_id
         );
-        debug!(url = %url, "FHIR push: GET Patient (search by identifier)");
+        debug!("FHIR push: GET Patient (search by identifier)");
         let mut req = self.http.get(&url);
         if let Some(h) = Self::auth_header(token) { req = req.header(h.0, h.1); }
 
-        let resp = req.send().await.context("GET Patient failed")?;
+        // Without the URL, which carries the Patient ID: the error is logged.
+        let resp = req.send().await.map_err(reqwest::Error::without_url).context("GET Patient failed")?;
         if !resp.status().is_success() {
             return Err(anyhow!("GET Patient returned {}", resp.status()));
         }
 
-        let bundle: Value = resp.json().await.context("Patient search response not JSON")?;
+        let bundle: Value = resp.json().await.map_err(reqwest::Error::without_url).context("Patient search response not JSON")?;
         if bundle["total"].as_u64().unwrap_or(0) > 0 {
             let id = bundle["entry"][0]["resource"]["id"]
                 .as_str()
                 .ok_or_else(|| anyhow!("Patient entry missing id"))?
                 .to_string();
-            debug!(patient_server_id = %id, "FHIR push: Patient already exists, reusing id");
+            debug!("FHIR push: Patient already exists, reusing id");
             return Ok(id);
         }
 
@@ -217,7 +225,7 @@ impl FhirPushClient {
             .as_str()
             .ok_or_else(|| anyhow!("POST Patient response missing id"))?
             .to_string();
-        info!(patient_server_id = %id, "Patient created on FHIR server");
+        info!("Patient created on FHIR server");
         Ok(id)
     }
 
@@ -346,6 +354,9 @@ pub fn start_fhir_backend_push_task(
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
                         warn!(skipped = n, "FHIR backend push task lagged; events dropped");
+                        if let Some(t) = state.gateway.perf.telemetry() {
+                            t.background_dropped(Task::FhirPush, n);
+                        }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 },
@@ -357,7 +368,15 @@ pub fn start_fhir_backend_push_task(
                         .collect();
                     for study_uid in ready {
                         pending.remove(&study_uid);
-                        push_study(&state, &client, &study_uid).await;
+                        let started = Instant::now();
+                        let result = push_study(&state, &client, &study_uid).await;
+                        if let Some(t) = state.gateway.perf.telemetry() {
+                            t.background(Task::FhirPush, started.elapsed(), result.is_ok());
+                        }
+                        match result {
+                            Ok(()) => info!(study_uid, "FHIR backend push: completed"),
+                            Err(e) => error!(study_uid, err = ?e, "FHIR backend push failed"),
+                        }
                     }
                 }
             }
@@ -368,15 +387,15 @@ pub fn start_fhir_backend_push_task(
 /// Push the current snapshot of `study_uid` from the local archive to the FHIR
 /// server. Best-effort: errors are logged and the study is not retried unless a
 /// fresh event re-arms the debounce.
-async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) {
+async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) -> Result<()> {
     let store = match state.backend.as_ref() {
         Backend::LocalArchive(s) => Arc::clone(s),
-        _ => return,
+        _ => return Ok(()),
     };
 
     info!(study_uid, "FHIR push: pushing debounced study");
 
-    let load_result = tokio::task::block_in_place(|| {
+    let (patient, imaging_study) = tokio::task::block_in_place(|| {
         let filters = CfindFilters {
             study_instance_uid: Some(study_uid.to_string()),
             ..Default::default()
@@ -403,45 +422,21 @@ async fn push_study(state: &AppState, client: &FhirPushClient, study_uid: &str) 
         let patient = study_row_to_patient(&study_row);
         let imaging_study = study_row_to_imaging_study(&study_row, series, None);
         Ok::<_, anyhow::Error>((patient, imaging_study))
-    });
+    })
+    .context("archive load")?;
 
-    let (patient, imaging_study) = match load_result {
-        Ok(r) => r,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: archive load failed");
-            return;
-        }
-    };
-
-    let patient_json = match serde_json::to_value(&patient) {
-        Ok(v) => v,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: serialize Patient");
-            return;
-        }
-    };
-
-    let token = match client.get_token().await {
-        Ok(t) => t,
-        Err(e) => {
-            error!(study_uid, err = ?e, "FHIR backend push: OAuth failed");
-            return;
-        }
-    };
+    let patient_json = serde_json::to_value(&patient).context("serialize Patient")?;
+    let token = client.get_token().await.context("OAuth")?;
     let token_ref = token.as_deref();
 
     let patient_server_id = match client.ensure_patient(&patient_json, token_ref).await {
         Ok(id) => id,
         Err(e) => {
             let fallback = patient_fhir_id(patient.id.as_str().into());
-            warn!(study_uid, err = ?e, fallback_id = %fallback, "FHIR backend push: ensure_patient failed, using local id");
+            warn!(study_uid, err = ?e, "FHIR backend push: ensure_patient failed, using local id");
             fallback
         }
     };
 
-    if let Err(e) = client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await {
-        error!(study_uid, err = ?e, "FHIR backend push: push_imaging_study failed");
-    } else {
-        info!(study_uid, "FHIR backend push: completed");
-    }
+    client.push_imaging_study(&imaging_study, &patient_server_id, token_ref).await
 }

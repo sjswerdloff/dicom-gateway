@@ -13,7 +13,7 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 | [07](#adr-07-frontend-mtls-enforced-at-the-handshake-fail-closed) | Frontend mTLS at the handshake, fail closed | Accepted |
 | [08](#adr-08-authenticate-for-the-archive-relay-for-gateway-backends) | Authenticate for the archive, relay for gateway backends | Accepted |
 | [09](#adr-09-one-snapshot-many-views) | One snapshot, many views | Accepted |
-| [10](#adr-10-configuration-changes-apply-by-restart) | Configuration changes apply by restart | Accepted (Windows gap) |
+| [10](#adr-10-configuration-changes-apply-by-restart) | Configuration changes apply by restart | Accepted |
 | [11](#adr-11-admin-ui-in-process-on-its-own-listener) | Admin UI in-process on its own listener | Accepted |
 | [12](#adr-12-shed-load-at-the-edge-share-backend-pools-per-operation) | Shed load at the edge, share pools per operation | Accepted |
 | [13](#adr-13-non-standard-extensions-are-opt-in-and-archive-only) | Non-standard extensions opt-in, archive-only | Accepted |
@@ -138,9 +138,11 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 
 **Context:** Hot-reloading every component (listeners, TLS, pools, backends) would be complex and error-prone. Two editors write the file.
 
-**Decision:** The gateway polls its config file's mtime every 2 s. On a change it shuts down gracefully and restarts: `exec()` on Unix, spawn-and-exit elsewhere. The editors validate before writing, keep a `.bak`, and write atomically by rename. The admin UI waits for a new process to answer before it reloads.
+**Decision:** The gateway polls its config file's mtime every 2 s. On a change it shuts down gracefully and restarts: `exec()` on Unix, spawn-and-exit in the foreground on Windows, and exit code 3 under the SCM, whose recovery actions start the service again (plan 27). The editors validate before writing, keep a `.bak`, and write atomically by rename. The admin UI waits for a new process to answer before it reloads.
 
-**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save. **Gap:** a Windows SCM service does not come back after the process spawn-exit (plan 27, not built).
+Renewed certificates take the same path (plan 49). A second watcher hashes the TLS files read once at startup every 10 s (`src/cert_watch.rs`). Unlike the config file, nobody waits for the result of a renewal, a certificate and its key are replaced one after the other, and some components fall back quietly on unusable material (the admin UI does not start, FHIR push loses its pinned CA). So the watcher restarts only when two reads agree and every TLS configuration that worked at startup builds from the new files with the startup builders; otherwise it warns once per set of contents and keeps running. CRLs are not watched, since CAs reissue them on a schedule; the DIMSE client and C-MOVE destination certificates are read per association and need no restart.
+
+**Consequences:** One code path for "apply config", with no partial states. Sessions and in-flight operations end on a save and on a certificate renewal. A renewing service needs no rights over the gateway's service, only over the files. An operator's own CRL still needs a manual restart.
 
 ---
 
@@ -410,3 +412,19 @@ The detailed reasoning for most decisions lives in the plan documents (`src/doc/
 - The database is patient data at rest (patient IDs, names, query contents), with its own backup and access needs (STRIDE §8).
 - Part A alone is not an ARR in IHE terms: it receives no ITI-20. Part B adds the syslog receiver (`src/audit/repo/receive.rs`, TLS with client certificates and UDP), whose messages take the same ingest path with the sender's address and certificate subject as origin. Its records are written by a second writer task; the store's single writer connection, under a lock, keeps the chain in order between the two.
 - Pruning and a broken chain are recorded as Audit Log Used and as a Use of Restricted Function alert, until the right PS3.15 codes are checked (plan 44 open decision 1).
+
+## ADR-28: Metrics from the performance recorder, over OTLP
+
+**Context:** The admin UI, the TUI and the tray show one instance at a time and forget their measurements at a restart. Sites want history, several instances side by side and alerts, in the monitoring system they already have. Plan 50.
+
+**Decision:**
+- **OTLP over HTTP with protobuf**, through the OpenTelemetry SDK. gRPC would add `tonic`; HTTP uses the `reqwest` already in the tree.
+- **The existing `PerfRecorder` is the source**, not spans from `#[instrument]`. Much of the work crosses blocking threads, where a current span is lost and the `OpMeter` is not. The exported numbers are those of the Performance tab.
+- **Labels from closed sets only.** UIDs, addresses, paths and error texts are never exported, and the calling AE title only when asked for.
+- **Best effort.** Recording adds to counters in memory, and a thread of the SDK sends them. An unusable `[otel]` section costs the metrics, not the start.
+
+**Consequences:**
+- Switching an operation off in the Performance tab also stops its export.
+- The exporter uses a blocking HTTP client, which must be created and dropped outside the Tokio runtime. Both entry points (`main.rs`, `service.rs`) therefore start it before the runtime and stop it after.
+- Operation ids, outcomes and metric names are an interface: renaming one breaks dashboards.
+- The audit trail stays on its own path (ADR-26), which does not lose messages while the receiver is away.

@@ -339,15 +339,9 @@ fn generate(dialog: &CertDialog) -> Result<String, String> {
         return Err(format!("configuration not changed: {e:#}"));
     }
 
-    // Linux restarts a running instance on a config change; Windows has no
-    // watcher for that yet (plan 27).
-    let pickup = if cfg!(windows) {
-        " Restart the instance to use it."
-    } else {
-        ""
-    };
+    // A running instance restarts on the config change, on Windows too (plan 27).
     let issuer = if from_ca { ", issued by the gateway CA" } else { "" };
-    Ok(format!("Created {cert_name} and {key_name}{issuer}.{pickup}"))
+    Ok(format!("Created {cert_name} and {key_name}{issuer}."))
 }
 
 /// The key is the one secret here, so on unix it is readable by its owner only.

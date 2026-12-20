@@ -487,6 +487,48 @@ pub struct FhirConfig {
     pub oauth: Option<FhirOAuthConfig>,
 }
 
+// ── OpenTelemetry ─────────────────────────────────────────────────────────────
+
+/// Metrics export over OTLP/HTTP. Not checked by [`validate`]: a mistake here
+/// costs the metrics, never the gateway's service.
+#[derive(Clone, Deserialize)]
+pub struct OtelConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Base address of the collector, e.g. `http://collector:4318`;
+    /// `/v1/metrics` is appended.
+    #[serde(default)]
+    pub endpoint: String,
+    /// Sent with every export, typically a token.
+    #[serde(default)]
+    pub headers: std::collections::BTreeMap<String, String>,
+    /// CA (or the collector's own certificate) to trust; without it the OS
+    /// store.
+    pub tls_ca_cert: Option<PathBuf>,
+    #[serde(default = "default_otel_interval_secs")]
+    pub interval_secs: u64,
+    /// Label DIMSE operations with the calling AE title. Every peer adds time
+    /// series of its own.
+    #[serde(default)]
+    pub peer_label: bool,
+}
+
+/// Without the headers' values, which are secrets.
+impl std::fmt::Debug for OtelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OtelConfig")
+            .field("enabled", &self.enabled)
+            .field("endpoint", &self.endpoint)
+            .field("headers", &self.headers.keys())
+            .field("tls_ca_cert", &self.tls_ca_cert)
+            .field("interval_secs", &self.interval_secs)
+            .field("peer_label", &self.peer_label)
+            .finish()
+    }
+}
+
+fn default_otel_interval_secs() -> u64 { 60 }
+
 // ── ATNA ──────────────────────────────────────────────────────────────────────
 
 /// IHE ATNA audit trail (plans 43 and 44).
@@ -721,6 +763,8 @@ pub struct Config {
     /// IHE ATNA audit trail.
     #[serde(default)]
     pub atna: AtnaConfig,
+    /// Metrics export to an OpenTelemetry collector (plan 50).
+    pub otel: Option<OtelConfig>,
 }
 
 impl Config {
@@ -732,6 +776,11 @@ impl Config {
     /// The `[atna.audit]` section when it is switched on.
     pub fn audit_sender(&self) -> Option<&AuditSenderConfig> {
         self.atna.audit.as_ref().filter(|a| a.enabled)
+    }
+
+    /// The `[otel]` section when it is switched on.
+    pub fn telemetry(&self) -> Option<&OtelConfig> {
+        self.otel.as_ref().filter(|o| o.enabled)
     }
 
     /// The `[archive]` section when the archive browser is to be served: it is
@@ -1514,9 +1563,6 @@ pub struct AdminConfig {
     /// Permit the UI to write the configuration file.
     #[serde(default = "default_true")]
     pub allow_config_write: bool,
-    /// Permit the UI to ask the service to restart itself.
-    #[serde(default = "default_true")]
-    pub allow_restart: bool,
     /// Serve `/api/backend/auth-token`, which replaces the relaying backend's
     /// fallback `auth_token` at runtime, without a restart (plan 40). The
     /// endpoint takes no session and no CSRF header, so a rotator script can
@@ -1551,7 +1597,6 @@ impl Default for AdminConfig {
             tls_client_ca: None,
             session_ttl_minutes: default_session_ttl_minutes(),
             allow_config_write: true,
-            allow_restart: true,
             allow_token_api: false,
             allow_network_without_login: false,
             allow_network_without_tls: false,
@@ -1889,6 +1934,9 @@ pub fn resolve_paths(config: &mut Config, config_path: &Path) {
             anchor(&mut oauth.tls_ca_cert);
         }
     }
+    if let Some(otel) = config.otel.as_mut() {
+        anchor(&mut otel.tls_ca_cert);
+    }
     if let Some(repo) = config.atna.repository.as_mut() {
         let db = repo
             .db
@@ -1939,7 +1987,8 @@ fn is_valid_uid(uid: &str) -> bool {
 }
 
 /// What a PEM file has to hold for the loader that will read it.
-enum Pem {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pem {
     Certificates,
     PrivateKey,
     Crls,
@@ -1950,7 +1999,7 @@ enum Pem {
 /// The listeners read this material while coming up and refuse to start
 /// without it, so the same reading done here turns "the service did not come
 /// back" into a message naming the file, at the moment the path is typed.
-fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
+pub(crate) fn check_pem(path: &Path, kind: Pem, key: &str) -> Result<()> {
     let pem = std::fs::read(path)
         .map_err(|e| anyhow!("{key}: cannot read {}: {e}", path.display()))?;
     match kind {
@@ -3087,6 +3136,13 @@ move_port = 11113
         assert!(cfg.admin.socket_addr().unwrap().ip().is_loopback());
         // A disabled UI refuses nothing; there is nothing to refuse.
         assert!(cfg.admin.listen_refusal().is_none());
+    }
+
+    #[test]
+    fn a_file_still_setting_the_removed_allow_restart_loads() {
+        // `[admin] allow_restart` was declared but never read (plan 49).
+        let cfg = parse("[admin]\nenabled = true\nallow_restart = false\n");
+        assert!(cfg.admin.enabled);
     }
 
     #[test]

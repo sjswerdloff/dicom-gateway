@@ -250,13 +250,12 @@ fn fetch_server_cert_chain(host: &str, port: u16, server_name: &str) -> Result<V
         .set_write_timeout(Some(Duration::from_secs(10)))
         .map_err(|e| format!("Cannot set write timeout: {e}"))?;
 
-    let config = rustls::ClientConfig::builder_with_protocol_versions(&[
-        &rustls::version::TLS13,
-        &rustls::version::TLS12,
-    ])
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-    .with_no_client_auth();
+    let config = rustls::ClientConfig::builder_with_provider(crate::backend::tls::crypto_provider())
+        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .map_err(|e| format!("TLS client initialization failed: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+        .with_no_client_auth();
 
     let server_name = rustls::pki_types::ServerName::try_from(server_name.to_string())
         .map_err(|_| format!("Invalid TLS server name: {server_name}"))?;

@@ -40,7 +40,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 
 # HTTP client for WADO-RS / QIDO-RS / STOW-RS (own clients in src/dicomweb/client/*)
 # "query" was previously unified in transitively via dicom-web (now removed).
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query", "gzip"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "json", "query", "gzip", "blocking"] }
 futures-util = "0.3"
 # SIMD substring search for the WADO-RS multipart boundary scanner
 memchr = "2"
@@ -65,12 +65,19 @@ tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "chrono
 tracing-appender = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 
+# Metrics export over OTLP/HTTP (plan 50). The exporter sends from a thread of
+# its own without a Tokio runtime, hence the blocking client; `reqwest-client`
+# would take precedence over it and fail there.
+opentelemetry = { version = "0.33", default-features = false, features = ["metrics"] }
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["metrics", "internal-logs"] }
+opentelemetry-otlp = { version = "0.33", default-features = false, features = ["http-proto", "reqwest-blocking-client", "metrics"] }
+
 # CLI
 clap = { version = "4", features = ["derive"] }
 
 # HTTP server (DICOMWeb frontend)
 axum = "0.8"
-axum-server = { version = "0.8", features = ["tls-rustls"] }
+axum-server = { version = "0.9", features = ["tls-rustls"] }
 tower-http = { version = "0.7", features = ["add-extension", "cors", "trace"] }
 multer = "3"
 
@@ -84,7 +91,7 @@ base64 = "0.23"
 
 # Authentication
 # v10 requires an explicit crypto backend; reuse aws-lc-rs (already pulled in by rustls).
-jsonwebtoken = { version = "11", features = ["aws_lc_rs"] }
+jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 # Admin UI passwords. SHA-256 above hashes bearer tokens, which are already
 # high-entropy; a password needs a memory-hard KDF with a per-hash salt.
 argon2 = "0.6"
@@ -133,7 +140,7 @@ eframe = { version = "0.38", default-features = false, features = ["clipboard", 
 # eframe::egui; this entry only turns the feature on.
 egui = { version = "0.38", default-features = false, features = ["monochrome_emoji_fonts"] }
 # Opens log files / folders in the desktop's default handler.
-opener = "0.8"
+opener = "0.9"
 # Folder picker in the tray's New-instance wizard (plan 47). The default
 # features use the XDG desktop portal on Linux, not GTK, so the tray still
 # needs no GTK libraries; Windows uses the native dialog.
@@ -147,6 +154,7 @@ quick-xml = "0.42"
 [dev-dependencies]
 tempfile = "3"
 wiremock = "0.6.5"
+opentelemetry_sdk = { version = "0.33", default-features = false, features = ["testing"] }
 
 # Tray icon. On Linux this is ksni — a pure-Rust StatusNotifierItem
 # implementation over D-Bus, which is the protocol KDE and the GNOME
@@ -162,7 +170,7 @@ tray-icon = { version = "0.28", default-features = false }
 windows-service = "0.8"
 # Named pipe DACL for the observe endpoint — the default pipe security grants
 # read access to Everyone, which would expose transfer metadata locally.
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",

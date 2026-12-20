@@ -56,11 +56,10 @@ A logged-in operator can:
 
 - Edit every section of `config.toml` except `[admin]` and `[observe]`, and save it (`allow_config_write`, default on). On Linux the file watcher restarts the gateway on save.
 - Onboard, re-issue, revoke and remove clients on the Clients page: tokens, certificates from the gateway CA, move destinations and allowed callers. The UI mints `secret_key` and creates the CA when it first needs them. See the next section.
-- Restart the service (`allow_restart`, default on).
 - Run connection tests against backends, and, when a TLS handshake fails for want of a CA, write the backend's certificate chain as a trusted CA file. The operator must confirm the certificate's SHA-256 fingerprint as shown. This is trust-on-first-use: it is as good as the network path at that moment and as careful as the operator is in comparing the fingerprint (`S2`, `T16`).
 - Delete FHIR subscriptions, reset performance data, and forget learned SOP classes.
 
-In effect a session is operator access. The two `allow_*` switches are the way to make the UI read-only where that is enough. The connection test makes the gateway open connections to addresses entered in the form. That is an SSRF primitive, but only for someone who can already rewrite the configuration.
+In effect a session is operator access. `allow_config_write` is the way to make the UI read-only where that is enough. The connection test makes the gateway open connections to addresses entered in the form. That is an SSRF primitive, but only for someone who can already rewrite the configuration.
 
 ### Admin UI: the backend token API
 

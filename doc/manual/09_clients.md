@@ -4,7 +4,7 @@ The admin UI's **Clients** page connects one more modality, workstation or viewe
 
 Open it from the dashboard's **Clients** link, or at `/clients` on the instance's admin UI.
 
-> _**[Screenshot needed]** — Admin UI, Clients page: the client list with one row's Actions open, and the New client form below._
+![New Client](images\new_client_page.png)
 
 ---
 

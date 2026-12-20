@@ -15,7 +15,7 @@ use super::{Backend, BackendTrait, FindQuery, InstanceData, InstanceId};
 
 // ── Shared helpers ────────────────────────────────────────────────────────
 
-fn dw_cfg(base_url: String) -> DicomWebConfig {
+pub(crate) fn dw_cfg(base_url: String) -> DicomWebConfig {
     DicomWebConfig {
         base_url,
         use_tls: Some(false),
@@ -33,7 +33,7 @@ fn dw_cfg(base_url: String) -> DicomWebConfig {
     }
 }
 
-fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
+pub(crate) fn dicomweb_backend(cfg: &DicomWebConfig) -> Backend {
     let http = crate::dicomweb::client::build_http_client(cfg).unwrap();
     Backend::DicomWeb {
         config: Arc::new(cfg.clone()),

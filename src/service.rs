@@ -97,7 +97,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let stop_tx = Arc::new(stop_tx);
     let stop_tx2 = Arc::clone(&stop_tx);
-    // Set only by the config watcher. An SCM Stop/Shutdown goes through the
+    // Set only by the config and certificate watchers. An SCM Stop/Shutdown goes through the
     // control handler instead, so a normal stop still exits 0 and stays down.
     let restart_requested = Arc::new(AtomicBool::new(false));
 
@@ -194,6 +194,10 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         allow_control: config.observe.allow_control,
         observer: crate::observe::observer(&config, &config_path),
     };
+    // Before the listeners and the admin UI read their certificates.
+    let cert_baseline = crate::cert_watch::Baseline::take(&config, &config_path);
+    // Before the runtime: its HTTP client is a blocking one.
+    let telemetry = crate::telemetry::start(&config, &config_path, &gateway);
     let admin_opts = crate::admin::prepare(&config, &config_path);
     let archive_browser_opts = crate::archive_browser::prepare(&config);
 
@@ -202,7 +206,8 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
-        crate::spawn_config_watcher(watched_config, stop_tx, restart_for_watcher);
+        crate::spawn_config_watcher(watched_config, Arc::clone(&stop_tx), Arc::clone(&restart_for_watcher));
+        crate::cert_watch::spawn(cert_baseline, stop_tx, restart_for_watcher);
         if let Some(endpoint) = observe_endpoint {
             crate::observe::spawn(
                 endpoint,
@@ -229,12 +234,15 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     if let Some(store) = gateway_for_shutdown.archive_store.get() {
         store.checkpoint();
     }
+    if let Some(telemetry) = telemetry {
+        telemetry.stop(crate::telemetry::STOP_LIMIT);
+    }
 
     let exit_code = match result {
         // A clean stop the SCM should undo: the failure actions (with the
         // non-crash flag) start the service again with the new config.
         Ok(()) if restart_requested.load(Ordering::SeqCst) => {
-            info!("Configuration changed — stopping so the SCM restarts the service");
+            info!("Configuration or certificate files changed — stopping so the SCM restarts the service");
             ServiceExitCode::ServiceSpecific(RESTART_EXIT_CODE)
         }
         Ok(()) => ServiceExitCode::Win32(0),

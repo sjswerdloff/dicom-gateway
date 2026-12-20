@@ -19,7 +19,6 @@
 //! written before the Part-10 switch.
 
 use anyhow::{anyhow, Context, Result};
-use dicom_object::meta::FileMetaTable;
 use dicom_object::InMemDicomObject;
 use dicom_transfer_syntax_registry::entries::{EXPLICIT_VR_LITTLE_ENDIAN, IMPLICIT_VR_LITTLE_ENDIAN};
 use dicom_transfer_syntax_registry::{TransferSyntaxIndex, TransferSyntaxRegistry};
@@ -38,14 +37,45 @@ pub(super) fn sanitize_uid(uid: &str) -> String {
 /// group), parse the header and return `(transfer_syntax_uid, dataset_offset)`.
 /// Returns `None` for a legacy bare dataset (no preamble/`DICM`), so files
 /// written before the Part-10 switch are handled transparently.
-pub(super) fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
+///
+/// The File Meta group is walked here rather than parsed by
+/// `FileMetaTable::from_reader`: dicom-object 0.10.1 rejects a meta group
+/// whose UIDs hold anything but digits and dots, and a rejected header would
+/// make a stored file look bare, so its preamble and meta would be sent as
+/// the dataset. Only the transfer syntax and the dataset's start are needed,
+/// and the group is always Explicit VR Little Endian.
+pub(crate) fn parse_part10_header(bytes: &[u8]) -> Option<(String, usize)> {
     if bytes.len() < 132 || &bytes[128..132] != b"DICM" {
         return None;
     }
-    // `FileMetaTable::from_reader` expects the reader positioned at `DICM`.
-    let mut cursor = Cursor::new(&bytes[128..]);
-    let meta = FileMetaTable::from_reader(&mut cursor).ok()?;
-    Some((meta.transfer_syntax().to_string(), 128 + cursor.position() as usize))
+    let mut pos = 132;
+    let mut ts_uid = None;
+    // Walk the group-0002 elements until the first one of another group, or
+    // the end of the bytes (a file with an empty dataset).
+    while pos + 8 <= bytes.len() {
+        let group = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
+        if group != 0x0002 {
+            break;
+        }
+        let element = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+        let vr = &bytes[pos + 4..pos + 6];
+        let (len, header) = if matches!(
+            vr,
+            b"OB" | b"OD" | b"OF" | b"OL" | b"OV" | b"OW" | b"SQ" | b"SV" | b"UC" | b"UN" | b"UR" | b"UT" | b"UV"
+        ) {
+            let raw = bytes.get(pos + 8..pos + 12)?;
+            (u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize, 12)
+        } else {
+            (u16::from_le_bytes([bytes[pos + 6], bytes[pos + 7]]) as usize, 8)
+        };
+        let value = bytes.get(pos + header..(pos + header).checked_add(len)?)?;
+        if element == 0x0010 {
+            let uid = String::from_utf8_lossy(value);
+            ts_uid = Some(uid.trim_end_matches(['\0', ' ']).trim().to_string());
+        }
+        pos += header + len;
+    }
+    ts_uid.filter(|uid| !uid.is_empty()).map(|uid| (uid, pos))
 }
 
 /// Read a stored archive file and return just the bare dataset bytes (the

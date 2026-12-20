@@ -50,7 +50,7 @@ mod extended;
 mod ingest;
 mod metadata;
 mod modify;
-mod part10;
+pub(crate) mod part10;
 mod patients;
 mod pool;
 mod reconcile;

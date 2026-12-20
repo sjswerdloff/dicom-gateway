@@ -70,6 +70,19 @@ pub fn reqwest_builder(paths: OutboundTlsPaths<'_>) -> Result<reqwest::ClientBui
     reqwest_builder_multi_pin(&ca_certs, paths.client_cert, paths.client_key)
 }
 
+/// [`reqwest_builder`] for a blocking client, trusting `ca_cert`. Build and
+/// drop the client outside any Tokio runtime.
+pub fn blocking_reqwest_builder(ca_cert: Option<&Path>) -> Result<reqwest::blocking::ClientBuilder> {
+    let ca_certs: Vec<&Path> = ca_cert.into_iter().collect();
+    let tls_config = build_pinned_rustls_client_config(
+        &ca_certs,
+        None,
+        None,
+        &[&rustls::version::TLS13, &rustls::version::TLS12],
+    )?;
+    Ok(reqwest::blocking::ClientBuilder::new().use_preconfigured_tls(tls_config))
+}
+
 fn reqwest_builder_multi_pin(
     ca_certs: &[&Path],
     client_cert: Option<&Path>,
@@ -95,7 +108,7 @@ pub fn build_pinned_rustls_client_config(
     client_key: Option<&Path>,
     protocol_versions: &[&'static SupportedProtocolVersion],
 ) -> Result<ClientConfig> {
-    let provider = Arc::new(default_crypto_provider());
+    let provider = crypto_provider();
     let verifier = build_verifier(ca_certs, provider.clone())?;
 
     let builder = ClientConfig::builder_with_provider(provider)
@@ -199,11 +212,16 @@ impl ServerCertVerifier for PinnedThenWebPkiVerifier {
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
 
-fn default_crypto_provider() -> CryptoProvider {
-    if let Some(p) = CryptoProvider::get_default() {
-        return (**p).clone();
+/// The crypto provider for every rustls config and verifier the gateway
+/// builds: the process default if one is installed, aws-lc-rs otherwise.
+///
+/// rustls 0.23.49 deprecated the builders that pick a provider implicitly,
+/// so callers pass this one explicitly.
+pub fn crypto_provider() -> Arc<CryptoProvider> {
+    match CryptoProvider::get_default() {
+        Some(p) => p.clone(),
+        None => Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     }
-    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn cert_fingerprint(cert: &CertificateDer<'_>) -> [u8; 32] {
@@ -299,7 +317,7 @@ mod pin_tests {
     ) -> bool {
         let file = pem_file(pinned);
         let verifier =
-            build_verifier(&[file.path()], Arc::new(default_crypto_provider())).expect("verifier");
+            build_verifier(&[file.path()], crypto_provider()).expect("verifier");
         let server = ServerName::try_from(name.to_string()).expect("name");
         verifier
             .verify_server_cert(end_entity, intermediates, &server, &[], UnixTime::now())

@@ -70,7 +70,7 @@ token_hash = "e3b0c442..."
 
 See [Authentication](../04_authentication.md) for token generation instructions.
 
-> _**[Screenshot needed]** — Admin UI Configuration, Frontend → Authentication: one client registered, token fingerprint visible._
+![Client Token](..\images\admin_client_token.png)
 
 ---
 

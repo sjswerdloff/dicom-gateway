@@ -916,4 +916,4 @@ fn vec_to_receiver(items: Vec<InstanceData>) -> mpsc::Receiver<Result<InstanceDa
 
 #[cfg(test)]
 #[path = "backend_tests.rs"]
-mod tests;
+pub(crate) mod tests;
