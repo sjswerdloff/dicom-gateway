@@ -255,9 +255,8 @@ async fn serve(
 }
 
 fn router(state: BrowserState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
-        .route("/assets/browser.js", get(browser_js))
         .route("/assets/browser.css", get(browser_css))
         .route("/api/sop-class", get(sop_class))
         .route("/dicomweb/studies", get(search_studies))
@@ -269,7 +268,11 @@ fn router(state: BrowserState) -> Router {
         .route("/api/sizes", post(sizes::post_sizes))
         .route("/api/delete", post(delete::post_delete))
         .route("/api/send", post(send::post_send))
-        .route("/api/send/{id}", get(send::get_send))
+        .route("/api/send/{id}", get(send::get_send));
+    let router = BROWSER_MODULES.iter().fold(router, |router, &(name, source)| {
+        router.route(&format!("/assets/{name}"), get(move || browser_module(source)))
+    });
+    router
         .route_layer(middleware::from_fn_with_state(state.clone(), audit_views))
         .layer(middleware::from_fn_with_state(state.clone(), check_host))
         .layer(middleware::from_fn(security_headers))
@@ -408,11 +411,21 @@ fn html_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn browser_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("assets/browser.js"),
-    )
+/// The page's script: `browser.js` and the ES modules it imports, served from
+/// `assets/` so the relative imports between them resolve behind any path prefix.
+const BROWSER_MODULES: &[(&str, &str)] = &[
+    ("browser.js", include_str!("assets/browser.js")),
+    ("common.js", include_str!("assets/common.js")),
+    ("tree.js", include_str!("assets/tree.js")),
+    ("basket.js", include_str!("assets/basket.js")),
+    ("detail.js", include_str!("assets/detail.js")),
+    ("send.js", include_str!("assets/send.js")),
+    ("delete.js", include_str!("assets/delete.js")),
+    ("url.js", include_str!("assets/url.js")),
+];
+
+async fn browser_module(source: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], source)
 }
 
 async fn browser_css() -> impl IntoResponse {
@@ -560,6 +573,29 @@ mod tests {
              disabled_services = [\"wado\"]\n[backend]\nmode = \"archive\"\n",
         );
         assert_eq!(wado_link(&no_wado), None);
+    }
+
+    /// Every module `browser.js` imports, directly or not, is in
+    /// `BROWSER_MODULES` and so served: one left out stops the whole page.
+    #[test]
+    fn every_imported_module_is_served() {
+        let source = |name: &str| {
+            BROWSER_MODULES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s).unwrap_or_else(|| panic!("{name} is not served"))
+        };
+        let mut todo = vec!["browser.js".to_string()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            for line in source(&name).lines() {
+                if let Some(rest) = line.split(" from './").nth(1).or_else(|| line.strip_prefix("import './")) {
+                    todo.push(rest.trim_end_matches("';").to_string());
+                }
+            }
+        }
+        let served: std::collections::BTreeSet<_> = BROWSER_MODULES.iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(seen, served, "a module is served but never imported, or the other way round");
     }
 
     #[test]

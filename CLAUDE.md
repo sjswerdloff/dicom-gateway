@@ -121,12 +121,14 @@ Web UI
   its own function instead of extending a long `match` or form.
 - Look for an existing helper before writing one. Share logic when a fix to one copy
   would be missed in the other; leave small, harmless repetition alone.
-- The admin page's script is ES modules: `app.js` wires up what `assets/*.js` export.
-  A new module needs its entry in `APP_MODULES` (`admin/server.rs`). The admin
-  stylesheets are listed in `STYLESHEETS` there, in cascade order: a page may leave
-  one out but never change the order. The other pages'
-  scripts are still one scope each, where a second function with the same name
-  silently replaces the first.
+- The admin main page and the archive browser are ES modules: `app.js` and
+  `browser.js` wire up what the other `assets/*.js` export. A new module needs its
+  entry in `APP_MODULES` (`admin/server.rs`) or `BROWSER_MODULES`
+  (`archive_browser/mod.rs`). A module cannot assign to an imported variable, so
+  state lives in the module that changes it. The admin stylesheets are listed in
+  `STYLESHEETS`, in cascade order: a page may leave one out but never change the
+  order. The other admin pages' scripts are still one scope each, where a second
+  function with the same name silently replaces the first.
 - **Don't run `cargo fmt`.** The code isn't rustfmt-formatted, so it would rewrite the
   whole repository. Match the surrounding style.
 - New Rust files start with the licence header, then a `//!` comment saying what the
