@@ -634,7 +634,40 @@ impl ConfigDraft {
     pub fn from_config(&mut self, cfg: &Config) {
         self.name = cfg.name.clone().unwrap_or_default();
 
-        // SCP (nested under frontend)
+        self.read_scp(cfg);
+        self.read_frontend(cfg);
+        self.read_fhir(cfg);
+
+        // Backend
+        self.backend.mode = match cfg.backend.mode {
+            BackendMode::Archive => 0,
+            BackendMode::DicomWeb => 1,
+            BackendMode::Dimse => 2,
+        };
+
+        self.read_dicomweb_backend(cfg);
+        self.read_archive(cfg);
+        self.read_dimse_client(cfg);
+        self.read_move_destinations(cfg);
+
+        // Log
+        self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
+        self.log.file = cfg.log.file;
+
+        self.read_admin(cfg);
+
+        // Performance recording
+        self.performance.exclude = cfg.performance.exclude.clone();
+
+        // Rendering
+        self.render.enabled = cfg.render.enabled;
+
+        self.read_atna(cfg);
+        self.read_auth(cfg);
+    }
+
+    /// `[frontend.scp]` and its pipelines.
+    fn read_scp(&mut self, cfg: &Config) {
         self.scp.ae_title = cfg.frontend.scp.ae_title.clone();
         self.scp.host = cfg.frontend.scp.host.clone();
         self.scp.port = cfg.frontend.scp.port.to_string();
@@ -653,8 +686,10 @@ impl ConfigDraft {
             files: p.files.as_ref().map(|f| f.display().to_string()).unwrap_or_default(),
             params: toml::to_string(&p.params).unwrap_or_default(),
         }).collect();
+    }
 
-        // Frontend
+    /// `[frontend]` and `[frontend.dicomweb]`.
+    fn read_frontend(&mut self, cfg: &Config) {
         self.frontend.mode = match cfg.frontend.mode {
             FrontendMode::Dimse => 0,
             FrontendMode::DicomWeb => 1,
@@ -704,8 +739,10 @@ impl ConfigDraft {
             client_auth_index(cfg.frontend.tls_client_auth_dimse);
         self.frontend.tls_client_auth_dicomweb =
             client_auth_index(cfg.frontend.tls_client_auth_dicomweb);
+    }
 
-        // FHIR (unified)
+    /// `[fhir]`, or the defaults when there is none.
+    fn read_fhir(&mut self, cfg: &Config) {
         if let Some(fhir) = &cfg.fhir {
             self.fhir.enabled = true;
             self.fhir.mode = match fhir.mode {
@@ -751,15 +788,10 @@ impl ConfigDraft {
                 ..Default::default()
             };
         }
+    }
 
-        // Backend
-        self.backend.mode = match cfg.backend.mode {
-            BackendMode::Archive => 0,
-            BackendMode::DicomWeb => 1,
-            BackendMode::Dimse => 2,
-        };
-
-        // DICOMWeb backend
+    /// `[dicomweb]`, the DICOMweb backend.
+    fn read_dicomweb_backend(&mut self, cfg: &Config) {
         let (dw_endpoint, dw_path) = cfg
             .dicomweb
             .as_ref()
@@ -821,8 +853,10 @@ impl ConfigDraft {
         self.dw_backend.services = cfg.dicomweb.as_ref()
             .map(|c| ServiceSwitches::of(&c.disabled_services, DicomWebService::id))
             .unwrap_or_default();
+    }
 
-        // Archive backend
+    /// `[archive]`.
+    fn read_archive(&mut self, cfg: &Config) {
         if let Some(arc) = &cfg.archive {
             self.archive.dir = arc.dir.display().to_string();
             self.archive.accept_any_aet = arc.accept_any_aet;
@@ -837,8 +871,10 @@ impl ConfigDraft {
                 aet: c.aet.clone().unwrap_or_default(),
             }).collect();
         }
+    }
 
-        // DIMSE client backend
+    /// `[dimse_client]`, the DIMSE backend.
+    fn read_dimse_client(&mut self, cfg: &Config) {
         if let Some(dc) = &cfg.dimse_client {
             self.dimse_client.host = dc.host.clone();
             self.dimse_client.port = dc.port.to_string();
@@ -867,8 +903,10 @@ impl ConfigDraft {
             self.dimse_client.cache = RetrieveCacheEdit::of(&dc.cache);
             self.dimse_client.services = ServiceSwitches::of(&dc.disabled_services, DimseService::id);
         }
+    }
 
-        // Move destinations
+    /// `[[move_destinations]]`.
+    fn read_move_destinations(&mut self, cfg: &Config) {
         self.move_destinations = cfg.move_destinations.iter().map(|m| MoveDestEdit {
             ae_title: m.ae_title.clone(),
             host: m.host.clone().unwrap_or_default(),
@@ -880,12 +918,10 @@ impl ConfigDraft {
             max_associations: m.max_associations.map(|n| n.to_string()).unwrap_or_default(),
             send_rs_url: m.send_rs_url.clone().unwrap_or_default(),
         }).collect();
+    }
 
-        // Log
-        self.log.level = LOG_LEVELS.iter().position(|&l| l == cfg.log.level.as_str()).unwrap_or(2);
-        self.log.file = cfg.log.file;
-
-        // Admin UI
+    /// `[admin]`.
+    fn read_admin(&mut self, cfg: &Config) {
         self.admin.enabled = cfg.admin.enabled;
         self.admin.bind_addr = cfg.admin.bind_addr.clone();
         self.admin.tls_cert = cfg.admin.tls_cert
@@ -899,14 +935,10 @@ impl ConfigDraft {
             .iter().filter(|u| !u.password_hash.trim().is_empty()).count();
         self.admin.allow_network_without_login = cfg.admin.allow_network_without_login;
         self.admin.allow_network_without_tls = cfg.admin.allow_network_without_tls;
+    }
 
-        // Performance recording
-        self.performance.exclude = cfg.performance.exclude.clone();
-
-        // Rendering
-        self.render.enabled = cfg.render.enabled;
-
-        // Audit trail
+    /// `[atna]` with its repository and sender.
+    fn read_atna(&mut self, cfg: &Config) {
         let path_text = |p: &Option<std::path::PathBuf>| p.as_ref().map(|p| p.display().to_string()).unwrap_or_default();
         self.atna.enforce = cfg.atna.enforce;
         self.atna.audit_source_id = cfg.atna.audit_source_id.clone().unwrap_or_default();
@@ -929,8 +961,10 @@ impl ConfigDraft {
             self.atna.tls_client_key = path_text(&sender.tls_client_key);
             self.atna.spool_max_bytes = sender.spool_max_bytes.to_string();
         }
+    }
 
-        // Auth
+    /// `[auth]` and its clients.
+    fn read_auth(&mut self, cfg: &Config) {
         if let Some(auth_cfg) = &cfg.auth {
             self.auth.enabled = true;
             self.auth.secret_key = auth_cfg.secret_key.clone();
@@ -949,7 +983,6 @@ impl ConfigDraft {
         }
     }
 
-
     /// Apply this draft onto a parsed document, preserving everything in it
     /// that the draft does not own.
     ///
@@ -967,130 +1000,156 @@ impl ConfigDraft {
             name => set_value(doc.as_table_mut(), "name", name),
         }
 
-        // [frontend]
-        {
-            let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
-            let t = fe.as_table_mut().unwrap();
-            set_value(t, "mode", FRONTEND_MODES[self.frontend.mode]);
+        // The order of the sections is the order a table missing from the file
+        // is added in.
+        self.write_frontend(doc);
+        self.write_backend(doc);
+        self.write_dicomweb_backend(doc);
+        self.write_archive(doc);
+        self.write_dimse_client(doc);
+        self.write_move_destinations(doc);
+        self.write_log(doc);
+        self.write_admin(doc);
+        self.write_performance(doc);
+        self.write_render(doc);
+        self.write_atna(doc);
+        self.write_auth(doc);
+        self.write_fhir(doc);
+    }
 
-            // [frontend.scp]
-            {
-                let scp = t["scp"].or_insert(Item::Table(Table::new()));
-                let st = scp.as_table_mut().unwrap();
-                set_value(st, "ae_title", self.scp.ae_title.trim());
-                set_value(st, "host", self.scp.host.trim());
-                if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
-                if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
-                if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
-                // Blank means "let the gateway derive it" — write no key at all,
-                // so the file keeps tracking `max_associations` instead of
-                // pinning whatever the derived value happened to be today.
-                set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
-                if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
-                    set_value(st, "idle_timeout_secs", p);
-                }
-                set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
-                // Omitted when off, so existing configs stay untouched.
-                if self.scp.accept_unknown_sop_classes {
-                    set_value(st, "accept_unknown_sop_classes", true);
-                } else {
-                    st.remove("accept_unknown_sop_classes");
-                }
-                if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
-                    set_value(st, "cmove_associations", n);
-                }
-                self.scp.services.write(st);
-
-                // [[frontend.scp.pipelines]]
-                if self.pipelines.is_empty() {
-                    st.remove("pipelines");
-                } else {
-                    let mut arr = toml_edit::ArrayOfTables::new();
-                    for pipeline in &self.pipelines {
-                        let mut t = Table::new();
-                        set_value(&mut t, "ae_title", pipeline.ae_title.trim());
-                        set_value(&mut t, "script", pipeline.script.trim());
-                        if !pipeline.files.trim().is_empty() {
-                            set_value(&mut t, "files", pipeline.files.trim());
-                        }
-                        // Text that is not TOML is left out here; `check`
-                        // refuses it before anything is written.
-                        if let Ok(params) = pipeline.params_table()
-                            && !params.is_empty()
-                        {
-                            // Implicit: a header only when it holds values of
-                            // its own, not before `[…params.defaults]` alone.
-                            let mut params = toml_table(&params);
-                            params.set_implicit(true);
-                            t.insert("params", Item::Table(params));
-                        }
-                        arr.push(t);
-                    }
-                    st.insert("pipelines", Item::ArrayOfTables(arr));
-                }
-            }
-
-            let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
-            if has_dw {
-                let dw = t["dicomweb"].or_insert(Item::Table(Table::new()));
-                let dt = dw.as_table_mut().unwrap();
-                set_value(dt, "bind_addr", self.frontend.bind_addr.trim());
-                let dicomweb_path = {
-                    let trimmed = self.frontend.path.trim();
-                    if trimmed.is_empty() { "/dicomweb" } else { trimmed }
-                };
-                set_value(dt, "path", dicomweb_path);
-                if let Ok(n) = self.frontend.max_concurrent_requests.trim().parse::<i64>() {
-                    set_value(dt, "max_concurrent_requests", n);
-                }
-                set_optional_int(
-                    dt,
-                    "max_concurrent_requests_per_client",
-                    &self.frontend.max_concurrent_requests_per_client,
-                );
-                set_optional_str(dt, "public_url", &self.frontend.public_url);
-                set_uid_list(dt, "cors_allowed_origins", &self.frontend.cors_allowed_origins);
-                match FRONTEND_ENCODINGS.get(self.frontend.encoding) {
-                    Some(&encoding) if self.frontend.encoding > 0 => set_value(dt, "encoding", encoding),
-                    _ => { dt.remove("encoding"); }
-                }
-                self.frontend.services.write(dt);
+    /// `[frontend]` with `[frontend.scp]` and `[frontend.dicomweb]`.
+    fn write_frontend(&self, doc: &mut DocumentMut) {
+        let fe = doc["frontend"].or_insert(Item::Table(Table::new()));
+        let t = fe.as_table_mut().unwrap();
+        set_value(t, "mode", FRONTEND_MODES[self.frontend.mode]);
+        self.write_scp(t);
+        self.write_frontend_dicomweb(t);
+        set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
+        set_optional_str(t, "tls_key", &self.frontend.tls_key);
+        t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
+            0 => FrontendTlsVersionMode::Tls13.as_str(),
+            1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
+            2 => FrontendTlsVersionMode::Tls12.as_str(),
+            _ => FrontendTlsVersionMode::Tls13.as_str(),
+        });
+        set_value(t, "tls_dimse_enabled", self.frontend.tls_dimse_enabled);
+        set_value(t, "tls_dicomweb_enabled", self.frontend.tls_dicomweb_enabled);
+        set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
+        set_optional_str(t, "tls_crl", &self.frontend.tls_crl);
+        // Omit the client-auth keys at "off" so existing configs stay untouched.
+        for (key, mode) in [
+            ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
+            ("tls_client_auth_dicomweb", self.frontend.tls_client_auth_dicomweb),
+        ] {
+            if mode == 0 {
+                t.remove(key);
             } else {
-                t.remove("dicomweb");
+                t[key] = value(FRONTEND_CLIENT_AUTH_MODES[mode.min(2)]);
             }
-            set_optional_str(t, "tls_cert", &self.frontend.tls_cert);
-            set_optional_str(t, "tls_key", &self.frontend.tls_key);
-            t["tls_version_mode"] = value(match self.frontend.tls_version_mode {
-                0 => FrontendTlsVersionMode::Tls13.as_str(),
-                1 => FrontendTlsVersionMode::Tls13WithFallback12.as_str(),
-                2 => FrontendTlsVersionMode::Tls12.as_str(),
-                _ => FrontendTlsVersionMode::Tls13.as_str(),
-            });
-            set_value(t, "tls_dimse_enabled", self.frontend.tls_dimse_enabled);
-            set_value(t, "tls_dicomweb_enabled", self.frontend.tls_dicomweb_enabled);
-            set_optional_str(t, "tls_client_ca", &self.frontend.tls_client_ca);
-            set_optional_str(t, "tls_crl", &self.frontend.tls_crl);
-            // Omit the client-auth keys at "off" so existing configs stay untouched.
-            for (key, mode) in [
-                ("tls_client_auth_dimse", self.frontend.tls_client_auth_dimse),
-                ("tls_client_auth_dicomweb", self.frontend.tls_client_auth_dicomweb),
-            ] {
-                if mode == 0 {
-                    t.remove(key);
-                } else {
-                    t[key] = value(FRONTEND_CLIENT_AUTH_MODES[mode.min(2)]);
+        }
+    }
+
+    /// `[frontend.scp]` and its pipelines.
+    fn write_scp(&self, t: &mut Table) {
+        let scp = t["scp"].or_insert(Item::Table(Table::new()));
+        let st = scp.as_table_mut().unwrap();
+        set_value(st, "ae_title", self.scp.ae_title.trim());
+        set_value(st, "host", self.scp.host.trim());
+        if let Ok(p) = self.scp.port.trim().parse::<i64>() { st["port"] = value(p); }
+        if let Ok(p) = self.scp.max_pdu.trim().parse::<i64>() { st["max_pdu_length"] = value(p); }
+        if let Ok(p) = self.scp.max_assoc.trim().parse::<i64>() { st["max_associations"] = value(p); }
+        // Blank means "let the gateway derive it" — write no key at all,
+        // so the file keeps tracking `max_associations` instead of
+        // pinning whatever the derived value happened to be today.
+        set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
+        if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
+            set_value(st, "idle_timeout_secs", p);
+        }
+        set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
+        // Omitted when off, so existing configs stay untouched.
+        if self.scp.accept_unknown_sop_classes {
+            set_value(st, "accept_unknown_sop_classes", true);
+        } else {
+            st.remove("accept_unknown_sop_classes");
+        }
+        if let Ok(n) = self.scp.cmove_associations.trim().parse::<i64>() {
+            set_value(st, "cmove_associations", n);
+        }
+        self.scp.services.write(st);
+        self.write_pipelines(st);
+    }
+
+    /// `[[frontend.scp.pipelines]]`.
+    fn write_pipelines(&self, st: &mut Table) {
+        if self.pipelines.is_empty() {
+            st.remove("pipelines");
+        } else {
+            let mut arr = toml_edit::ArrayOfTables::new();
+            for pipeline in &self.pipelines {
+                let mut t = Table::new();
+                set_value(&mut t, "ae_title", pipeline.ae_title.trim());
+                set_value(&mut t, "script", pipeline.script.trim());
+                if !pipeline.files.trim().is_empty() {
+                    set_value(&mut t, "files", pipeline.files.trim());
                 }
+                // Text that is not TOML is left out here; `check`
+                // refuses it before anything is written.
+                if let Ok(params) = pipeline.params_table()
+                    && !params.is_empty()
+                {
+                    // Implicit: a header only when it holds values of
+                    // its own, not before `[…params.defaults]` alone.
+                    let mut params = toml_table(&params);
+                    params.set_implicit(true);
+                    t.insert("params", Item::Table(params));
+                }
+                arr.push(t);
             }
+            st.insert("pipelines", Item::ArrayOfTables(arr));
         }
+    }
 
-        // [backend]
-        {
-            let be = doc["backend"].or_insert(Item::Table(Table::new()));
-            let t = be.as_table_mut().unwrap();
-            set_value(t, "mode", BACKEND_MODES[self.backend.mode]);
+    /// `[frontend.dicomweb]`, present only when the frontend serves DICOMweb.
+    fn write_frontend_dicomweb(&self, t: &mut Table) {
+        let has_dw = self.frontend.mode == 1 || self.frontend.mode == 2;
+        if has_dw {
+            let dw = t["dicomweb"].or_insert(Item::Table(Table::new()));
+            let dt = dw.as_table_mut().unwrap();
+            set_value(dt, "bind_addr", self.frontend.bind_addr.trim());
+            let dicomweb_path = {
+                let trimmed = self.frontend.path.trim();
+                if trimmed.is_empty() { "/dicomweb" } else { trimmed }
+            };
+            set_value(dt, "path", dicomweb_path);
+            if let Ok(n) = self.frontend.max_concurrent_requests.trim().parse::<i64>() {
+                set_value(dt, "max_concurrent_requests", n);
+            }
+            set_optional_int(
+                dt,
+                "max_concurrent_requests_per_client",
+                &self.frontend.max_concurrent_requests_per_client,
+            );
+            set_optional_str(dt, "public_url", &self.frontend.public_url);
+            set_uid_list(dt, "cors_allowed_origins", &self.frontend.cors_allowed_origins);
+            match FRONTEND_ENCODINGS.get(self.frontend.encoding) {
+                Some(&encoding) if self.frontend.encoding > 0 => set_value(dt, "encoding", encoding),
+                _ => { dt.remove("encoding"); }
+            }
+            self.frontend.services.write(dt);
+        } else {
+            t.remove("dicomweb");
         }
+    }
 
-        // [dicomweb] (backend)
+    /// `[backend]`.
+    fn write_backend(&self, doc: &mut DocumentMut) {
+        let be = doc["backend"].or_insert(Item::Table(Table::new()));
+        let t = be.as_table_mut().unwrap();
+        set_value(t, "mode", BACKEND_MODES[self.backend.mode]);
+    }
+
+    /// `[dicomweb]`, the DICOMweb backend, present only when it is the backend.
+    fn write_dicomweb_backend(&self, doc: &mut DocumentMut) {
         match self.backend.mode {
             1 => {
                 let dw = doc["dicomweb"].or_insert(Item::Table(Table::new()));
@@ -1140,8 +1199,10 @@ impl ConfigDraft {
             }
             _ => { doc.remove("dicomweb"); }
         }
+    }
 
-        // [archive]
+    /// `[archive]`, kept while the archive backend or the "both" frontend needs it.
+    fn write_archive(&self, doc: &mut DocumentMut) {
         match self.backend.mode {
             0 => {
                 let arc = doc["archive"].or_insert(Item::Table(Table::new()));
@@ -1180,8 +1241,10 @@ impl ConfigDraft {
                 }
             }
         }
+    }
 
-        // [dimse_client]
+    /// `[dimse_client]`, the DIMSE backend, present only when it is the backend.
+    fn write_dimse_client(&self, doc: &mut DocumentMut) {
         match self.backend.mode {
             2 => {
                 let dc = doc["dimse_client"].or_insert(Item::Table(Table::new()));
@@ -1237,8 +1300,10 @@ impl ConfigDraft {
             }
             _ => { doc.remove("dimse_client"); }
         }
+    }
 
-        // [[move_destinations]]
+    /// `[[move_destinations]]`.
+    fn write_move_destinations(&self, doc: &mut DocumentMut) {
         if self.move_destinations.is_empty() {
             doc.remove("move_destinations");
         } else {
@@ -1258,22 +1323,24 @@ impl ConfigDraft {
             }
             doc["move_destinations"] = Item::ArrayOfTables(arr);
         }
+    }
 
-        // [log]
-        {
-            let log = doc["log"].or_insert(Item::Table(Table::new()));
-            let t = log.as_table_mut().unwrap();
-            set_value(t, "level", LOG_LEVELS[self.log.level]);
-            set_value(t, "file", self.log.file);
-        }
+    /// `[log]`.
+    fn write_log(&self, doc: &mut DocumentMut) {
+        let log = doc["log"].or_insert(Item::Table(Table::new()));
+        let t = log.as_table_mut().unwrap();
+        set_value(t, "level", LOG_LEVELS[self.log.level]);
+        set_value(t, "file", self.log.file);
+    }
 
-        // [admin]
-        //
-        // Only touched when it is switched on or the file already carries the
-        // table. Writing it unconditionally would sprinkle an `[admin]` section
-        // into every configuration that has never wanted one — while a file
-        // that *does* have the table must still be able to record
-        // `enabled = false`, so the presence check cannot be on the flag alone.
+    /// `[admin]`.
+    ///
+    /// Only touched when it is switched on or the file already carries the
+    /// table. Writing it unconditionally would sprinkle an `[admin]` section
+    /// into every configuration that has never wanted one — while a file
+    /// that *does* have the table must still be able to record
+    /// `enabled = false`, so the presence check cannot be on the flag alone.
+    fn write_admin(&self, doc: &mut DocumentMut) {
         if self.admin.enabled
             || doc.get("admin").is_some()
             || !self.admin.tls_client_ca.trim().is_empty()
@@ -1286,12 +1353,14 @@ impl ConfigDraft {
             set_optional_str(t, "tls_key", &self.admin.tls_key);
             set_optional_str(t, "tls_client_ca", &self.admin.tls_client_ca);
         }
+    }
 
-        // [performance]
-        //
-        // The [admin] rule again: a file without the table that still holds the
-        // default gets none, while a file carrying it can record any list —
-        // including the empty one that switches the default exclusion off.
+    /// `[performance]`.
+    ///
+    /// The [admin] rule again: a file without the table that still holds the
+    /// default gets none, while a file carrying it can record any list —
+    /// including the empty one that switches the default exclusion off.
+    fn write_performance(&self, doc: &mut DocumentMut) {
         if self.performance.exclude != config::PerformanceConfig::default().exclude
             || doc.get("performance").is_some()
         {
@@ -1299,12 +1368,14 @@ impl ConfigDraft {
             let t = performance.as_table_mut().unwrap();
             set_value(t, "exclude", Array::from_iter(self.performance.exclude.iter().map(|e| e.trim())));
         }
+    }
 
-        // [render]
-        //
-        // Only `enabled = false` is written: the default is on, so a section
-        // holding only defaults is left out, and `max_decoded_bytes`, which
-        // the editor does not show, is kept as the file has it.
+    /// `[render]`.
+    ///
+    /// Only `enabled = false` is written: the default is on, so a section
+    /// holding only defaults is left out, and `max_decoded_bytes`, which
+    /// the editor does not show, is kept as the file has it.
+    fn write_render(&self, doc: &mut DocumentMut) {
         if self.render.enabled {
             if let Some(t) = doc.get_mut("render").and_then(Item::as_table_mut) {
                 t.remove("enabled");
@@ -1316,11 +1387,13 @@ impl ConfigDraft {
             let render = doc["render"].or_insert(Item::Table(Table::new()));
             set_value(render.as_table_mut().unwrap(), "enabled", false);
         }
+    }
 
-        // [atna], [atna.repository], [atna.audit]
-        //
-        // The [admin] rule: nothing is added to a file that has never audited,
-        // and a part switched off keeps its table with `enabled = false`.
+    /// `[atna]`, `[atna.repository]` and `[atna.audit]`.
+    ///
+    /// The [admin] rule: nothing is added to a file that has never audited,
+    /// and a part switched off keeps its table with `enabled = false`.
+    fn write_atna(&self, doc: &mut DocumentMut) {
         let a = &self.atna;
         if a.enforce || a.repository || a.sender || !a.audit_source_id.trim().is_empty()
             || !a.enterprise_site_id.trim().is_empty() || doc.get("atna").is_some()
@@ -1380,8 +1453,10 @@ impl ConfigDraft {
                 }
             }
         }
+    }
 
-        // [auth] + [[auth.clients]]
+    /// `[auth]` and `[[auth.clients]]`. Mints the signing key when there is none.
+    fn write_auth(&mut self, doc: &mut DocumentMut) {
         if self.auth.enabled {
             if self.auth.secret_key.trim().is_empty() {
                 self.auth.secret_key = crate::auth::generate_secret_key();
@@ -1423,8 +1498,10 @@ impl ConfigDraft {
         } else {
             doc.remove("auth");
         }
+    }
 
-        // [fhir] — only when archive backend
+    /// `[fhir]`, present only with the archive backend.
+    fn write_fhir(&self, doc: &mut DocumentMut) {
         if self.backend.mode == 0 && self.fhir.enabled {
             let fhir_table = doc["fhir"].or_insert(Item::Table(Table::new()));
             let t = fhir_table.as_table_mut().unwrap();
@@ -1465,7 +1542,6 @@ impl ConfigDraft {
         } else {
             doc.remove("fhir");
         }
-
     }
 
     /// This draft applied to the file at `path`, as TOML text.
