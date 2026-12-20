@@ -192,7 +192,7 @@ graph LR
 
 - **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
 - **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`) with one card per pipeline whose parameter fields come from the script's `parameters()`, connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
-- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
+- **PerfRecorder** (`src/perf.rs`, `src/perf/`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
 
 ### Configuration (`src/config.rs`, `src/config_edit/`)
 
