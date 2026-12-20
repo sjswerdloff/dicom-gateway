@@ -10,7 +10,8 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Per-connection DICOM association handler.
+//! Per-connection DICOM handler: admission, access control and negotiation. The established
+//! association runs in `association.rs`.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -21,7 +22,7 @@ use anyhow::{anyhow, Result};
 use dicom_ul::{
     association::{
         server::{Negotiation, ServerAssociation, ServerAssociationOptions},
-        Association, CloseSocket, SyncAssociation,
+        Association, CloseSocket,
     },
     pdu::{
         writer::write_pdu,
@@ -31,44 +32,26 @@ use dicom_ul::{
     },
 };
 use tokio::sync::OwnedSemaphorePermit;
-use tracing::{debug, error, info, warn};
+use tracing::{info, warn};
 
-use crate::{
-    backend::{Backend, InstanceData, Stored},
-    pipeline::{ClosedGuard, ObserveCtx, PipelineRegistry},
-    config::{BackendMode, Config, DimseService, ScpConfig},
-    dimse::auth::{GatewayAccessControl, PresentedIdentity},
-    limits::PeerSlot,
-    perf::{AssocMeter, AssocOutcome, OpKind, OpMeter},
-    tui::{ScpAssocGuard, ScpOp},
-    tui::state::{
-        AssocDetails, NegotiatedContext, RoleSelection, SubscriptionEvent, TransferEntry,
-        TransferProtocol,
-    },
-};
+use crate::audit::{context::AuditContext, Actor, AlertKind};
+use crate::backend::Backend;
+use crate::config::{BackendMode, Config, DimseService, ScpConfig};
+use crate::dimse::auth::{GatewayAccessControl, PresentedIdentity};
 use crate::dimse::{
-    build_cfind_rsp_command, build_cfind_rsp_command_with_comment, build_cget_rsp_command,
-    build_cmove_rsp_command,
-    build_cecho_rsp_command, build_cstore_rsp_command, is_supported_qr_model,
-    C_CANCEL_RQ, EXPLICIT_VR_LE, IMPLICIT_VR_LE,
+    EXPLICIT_VR_LE, IMPLICIT_VR_LE,
     PATIENT_ROOT_FIND, PATIENT_ROOT_GET, PATIENT_ROOT_MOVE,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
     STORAGE_SOP_CLASSES,
     STUDY_ROOT_FIND, STUDY_ROOT_GET, STUDY_ROOT_MOVE,
     VERIFICATION_SOP_CLASS,
 };
+use crate::limits::PeerSlot;
+use crate::perf::{AssocMeter, AssocOutcome};
+use crate::pipeline::PipelineRegistry;
+use crate::tui::state::{AssocDetails, NegotiatedContext, RoleSelection};
+use crate::tui::ScpAssocGuard;
 
-use super::cfind::handle_cfind;
-use super::cget::handle_cget;
-use super::cmove::handle_cmove;
-use super::cstore::handle_cstore;
-use super::echo::handle_cecho;
-use super::pdu::{AssocMessage, audit_ids, extract_transfer_uids, receive_message, send_command};
-use crate::audit::{
-    context::{AuditContext, Parties},
-    Actor, AlertKind, AuditScope, DataAction, ScopeTemplate,
-};
-use crate::audit::event::SharedScope;
+use super::association::run_association;
 
 // ── Entry point ───────────────────────────────────────────────────────────────
 
@@ -90,7 +73,7 @@ impl Admission {
         Self { permit: Some(permit), peer_slot: Some(peer_slot) }
     }
 
-    fn release(&mut self) {
+    pub(super) fn release(&mut self) {
         self.permit = None;
         self.peer_slot = None;
     }
@@ -380,449 +363,6 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_association<S>(
-    mut assoc: ServerAssociation<S>,
-    peer: String,
-    peer_ip: String,
-    config: &Config,
-    backend: &Backend,
-    pipelines: &PipelineRegistry,
-    guard: ScpAssocGuard,
-    mut admission: Admission,
-    token: Option<String>,
-    verified: Option<String>,
-    assoc_meter: &mut AssocMeter,
-) -> Result<()>
-where
-    S: Read + Write + CloseSocket + Send + 'static,
-    ServerAssociation<S>: SyncAssociation<S>,
-{
-    guard.set_aet(assoc.peer_ae_title().trim());
-    assoc_meter.established(assoc.peer_ae_title().trim());
-    info!(peer = %peer, peer_ae = assoc.peer_ae_title(), "Association established");
-    debug!(
-        acceptor_max_pdu = assoc.acceptor_max_pdu_length(),
-        requestor_max_pdu = assoc.requestor_max_pdu_length(),
-        "PDU length negotiation"
-    );
-
-    for pc in assoc.presentation_contexts() {
-        use dicom_ul::pdu::PresentationContextResultReason;
-        if pc.reason == PresentationContextResultReason::Acceptance {
-            if config.frontend.scp.accept_unknown_sop_classes
-                && !is_listed_abstract_syntax(&pc.abstract_syntax, &config.frontend.scp)
-            {
-                // What promiscuous acceptance let through — the UIDs an
-                // operator would pin into `extra_sop_classes`.
-                info!(peer = %peer, ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                      "Accepted unlisted abstract syntax {}", pc.abstract_syntax);
-            } else {
-                debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                       transfer_syntax = %pc.transfer_syntax, "Presentation context accepted");
-            }
-        } else {
-            if pc.reason == PresentationContextResultReason::AbstractSyntaxNotSupported {
-                guard.gateway_state().sop_classes.record_refused(
-                    assoc.peer_ae_title().trim(), &peer_ip, &pc.abstract_syntax,
-                );
-            }
-            debug!(ctx_id = pc.id, abstract_syntax = %pc.abstract_syntax,
-                   reason = ?pc.reason, "Presentation context rejected");
-        }
-    }
-
-    // ── AET / IP filtering (archive mode only) ────────────────────────────────
-    if let Backend::LocalArchive(_) = backend
-        && let Some(arc_cfg) = &config.archive
-            && !arc_cfg.accept_any_aet {
-                let peer_aet = assoc.peer_ae_title().trim().to_string();
-                let allowed = arc_cfg.allowed_callers.iter().any(|c| {
-                    let aet_ok = c.aet.as_deref().is_none_or(|a| a.trim() == peer_aet.as_str());
-                    let ip_ok  = c.ip.as_deref().is_none_or(|i| i.trim() == peer_ip.as_str());
-                    aet_ok && ip_ok
-                });
-                if !allowed {
-                    warn!(peer_aet = %peer_aet, peer_ip = %peer_ip,
-                          "Caller not in allowed list; aborting association");
-                    if let Some(audit) = guard.gateway_state().audit() {
-                        let caller = Actor::dicom_node(&peer_aet, Some(peer_ip.clone()), verified.clone());
-                        let detail = "association aborted: caller not in [archive] allowed_callers".to_string();
-                        audit.peer_alert(AlertKind::UseOfRestrictedFunction, &peer_ip, caller, detail);
-                    }
-                    assoc_meter.set_outcome(AssocOutcome::Refused);
-                    let _ = tokio::task::block_in_place(|| assoc.abort());
-                    return Ok(());
-                }
-            }
-
-    // ── Scripted pipeline (plan 33), chosen by the called AE title ────────────
-    let pipeline = pipelines.for_called_aet(assoc.called_ae_title());
-    let calling_aet = assoc.peer_ae_title().trim().to_string();
-    if let Some(p) = &pipeline {
-        info!(peer = %peer, pipeline = %p.ae_title, "Association runs through a pipeline");
-    }
-    // Tells the pipeline the association is over, however this returns.
-    let _closed = ClosedGuard {
-        pipeline: pipeline.clone(),
-        assoc_id: guard.id,
-        calling_aet: calling_aet.clone(),
-        token: token.clone(),
-    };
-
-    // ── Audit (plan 43): who takes part; transfers get one record per study
-    // and leg for the whole association, queries one each ─────────────────
-    let parties = guard.gateway_state().audit().map(|ctx| {
-        let caller = Actor::dicom_node(&calling_aet, Some(peer_ip.clone()), verified.clone());
-        Parties::new(ctx, caller, backend.audit_node(), backend.audit_credential(token.as_deref()))
-    });
-    let transfer_audit = parties.as_ref().map(Parties::inbound);
-    // What the pipeline's on_receive rewrote, with the pipeline as the actor.
-    let pipeline_audit = match (&pipeline, guard.gateway_state().audit()) {
-        (Some(p), Some(ctx)) if p.has_on_receive() => {
-            let template = ScopeTemplate::Accessed { actor: Actor::pipeline(&p.ae_title), action: DataAction::Update };
-            Some(SharedScope::new(AuditScope::new(&ctx.sink, template)))
-        }
-        _ => None,
-    };
-
-    // ── Main receive loop ─────────────────────────────────────────────────────
-    loop {
-        let (msg, started) = match tokio::task::block_in_place(|| receive_message(&mut assoc)) {
-            Ok(m) => m,
-            Err(e) if is_idle_timeout(&e) => {
-                // The socket read timeout fired: no inbound data for the whole
-                // idle window. Reclaim the association slot rather than let a
-                // silent peer hold it indefinitely.
-                info!(peer = %peer, "Association idle timeout; closing");
-                assoc_meter.set_outcome(AssocOutcome::IdleTimeout);
-                let _ = tokio::task::block_in_place(|| assoc.abort());
-                break;
-            }
-            Err(e) => {
-                error!(error = %e, "Error receiving DIMSE message; aborting association");
-                assoc_meter.set_outcome(AssocOutcome::Aborted);
-                let _ = tokio::task::block_in_place(|| assoc.abort());
-                break;
-            }
-        };
-
-        // The operation's clock started at its first PDU; everything until the
-        // whole message was in hand is receiving.
-        let meter = OpMeter::started_at(started);
-        meter.add_receive(meter.elapsed());
-        if let Some(kind) = msg.op_kind() {
-            guard.gateway_state().perf.trace(&meter, kind, None);
-        }
-
-        match msg {
-            AssocMessage::CFind { cmd, id_bytes, ctx_id, ts_uid } => {
-                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
-                       ctx_id, ts = %ts_uid, "C-FIND-RQ received");
-                if !is_supported_qr_model(&cmd.affected_sop_class) {
-                    let rsp = build_cfind_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, false,
-                    );
-                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CFind, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                if !config.frontend.scp.service_enabled(DimseService::CFind) {
-                    let rsp = build_cfind_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, false,
-                    );
-                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CFind, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CFind, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                guard.set_op(ScpOp::CFind);
-                let status = match handle_cfind(
-                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, token.as_deref(), &meter,
-                    parties.as_ref(),
-                ).await {
-                    Ok(()) => STATUS_SUCCESS,
-                    Err(e) => {
-                        error!(error = %format!("{e:#}"), "C-FIND processing error");
-                        // A refused query says why; other failures keep no comment.
-                        let rsp = build_cfind_rsp_command_with_comment(
-                            &cmd.affected_sop_class, cmd.message_id,
-                            STATUS_FAILURE_CANNOT_UNDERSTAND, false,
-                            crate::error::GatewayError::bad_query(&e),
-                        );
-                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
-                        STATUS_FAILURE_CANNOT_UNDERSTAND
-                    }
-                };
-                guard.set_op(ScpOp::Idle);
-                assoc_meter.record(&meter, OpKind::CFind, status);
-            }
-            AssocMessage::CGet { cmd, id_bytes, ctx_id, ts_uid } => {
-                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
-                       ctx_id, ts = %ts_uid, "C-GET-RQ received");
-                if !is_supported_qr_model(&cmd.affected_sop_class) {
-                    let rsp = build_cget_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
-                    );
-                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CGet, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                if !config.frontend.scp.service_enabled(DimseService::CGet) {
-                    let rsp = build_cget_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
-                    );
-                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CGet, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CGet, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                guard.set_op(ScpOp::CGet);
-                let (peer_addr, peer_aet) = guard.peer_info();
-                let status = match handle_cget(
-                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend,
-                    guard.gateway_state(), &peer_aet, &peer_addr, token.as_deref(), &meter,
-                    parties.as_ref().map(|p| p.outbound(None)),
-                ).await {
-                    Ok(status) => status,
-                    Err(e) => {
-                        error!(error = %e, "C-GET processing error");
-                        let rsp = crate::dimse::build_cget_rsp_command_with(
-                            &cmd.affected_sop_class, cmd.message_id,
-                            STATUS_FAILURE_CANNOT_UNDERSTAND, [0; 4], false, Some(&e.to_string()),
-                        );
-                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
-                        STATUS_FAILURE_CANNOT_UNDERSTAND
-                    }
-                };
-                guard.set_op(ScpOp::Idle);
-                assoc_meter.record(&meter, OpKind::CGet, status);
-            }
-            AssocMessage::CMove { cmd, id_bytes, ctx_id, ts_uid } => {
-                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
-                       destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
-                if !is_supported_qr_model(&cmd.affected_sop_class) {
-                    let rsp = build_cmove_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
-                    );
-                    refuse_unsupported_model(&mut assoc, ctx_id, &cmd.affected_sop_class, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CMove, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                if !config.frontend.scp.service_enabled(DimseService::CMove) {
-                    let rsp = build_cmove_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED, 0, 0, 0, 0,
-                    );
-                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CMove, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CMove, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                guard.set_op(ScpOp::CMove);
-                let status = match handle_cmove(
-                    &mut assoc, &cmd, &id_bytes, ctx_id, &ts_uid, backend, config, &peer_ip,
-                    guard.gateway_state(), token.as_deref(), &meter, parties.as_ref(),
-                ).await {
-                    Ok(status) => status,
-                    Err(e) => {
-                        error!(error = %e, "C-MOVE processing error");
-                        let rsp = build_cmove_rsp_command(
-                            &cmd.affected_sop_class, cmd.message_id,
-                            STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
-                        );
-                        let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp)));
-                        STATUS_FAILURE_CANNOT_UNDERSTAND
-                    }
-                };
-                guard.set_op(ScpOp::Idle);
-                assoc_meter.record(&meter, OpKind::CMove, status);
-            }
-            AssocMessage::CEcho { cmd, ctx_id } => {
-                debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
-                if !config.frontend.scp.service_enabled(DimseService::CEcho) {
-                    let rsp = build_cecho_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED,
-                    );
-                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CEcho, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CEcho, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                guard.set_op(ScpOp::CEcho);
-                let status = match handle_cecho(&mut assoc, &cmd, ctx_id, backend, &meter).await {
-                    Ok(status) => status,
-                    Err(e) => {
-                        error!(error = %e, "C-ECHO processing error");
-                        STATUS_FAILURE_CANNOT_UNDERSTAND
-                    }
-                };
-                guard.set_op(ScpOp::Idle);
-                assoc_meter.record(&meter, OpKind::CEcho, status);
-            }
-            AssocMessage::CStore { cmd, data_bytes, ctx_id, ts_uid } => {
-                debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
-                       ctx_id, ts = %ts_uid, "C-STORE-RQ received");
-                // Reached with C-STORE off when C-GET keeps the storage
-                // classes negotiable, or under accept_unknown_sop_classes.
-                if !config.frontend.scp.service_enabled(DimseService::CStore) {
-                    let rsp = build_cstore_rsp_command(
-                        &cmd.affected_sop_class, cmd.message_id, STATUS_SOP_CLASS_NOT_SUPPORTED,
-                        &cmd.affected_sop_instance,
-                    );
-                    refuse_disabled_service(&mut assoc, ctx_id, DimseService::CStore, rsp, &meter);
-                    assoc_meter.record(&meter, OpKind::CStore, STATUS_SOP_CLASS_NOT_SUPPORTED);
-                    continue;
-                }
-                guard.set_op(ScpOp::CStore);
-                // Bytes: the clone below shares the buffer with the backend
-                // store — no copy of the instance payload.
-                let data_bytes = bytes::Bytes::from(data_bytes);
-                let pipe_ctx = ObserveCtx { assoc_id: guard.id, calling_aet: &calling_aet, token: token.as_deref() };
-                let as_instance = |bytes: &bytes::Bytes| InstanceData {
-                    sop_class_uid: cmd.affected_sop_class.clone(),
-                    sop_instance_uid: cmd.affected_sop_instance.clone(),
-                    transfer_syntax: ts_uid.clone(),
-                    payload: bytes.clone().into(),
-                };
-                // A pipeline's on_receive may change what is forwarded; a
-                // script error fails this C-STORE.
-                let received = match &pipeline {
-                    Some(p) if p.has_on_receive() => tokio::task::block_in_place(|| meter.script(|| {
-                        p.receive(&as_instance(&data_bytes), &pipe_ctx)?
-                            .map(|changed| changed.payload.bytes().map_err(anyhow::Error::from))
-                            .transpose()
-                    })),
-                    _ => Ok(None),
-                };
-                let reached_backend = received.is_ok();
-                let rewritten = matches!(received, Ok(Some(_)));
-                let (data_bytes, store_result) = match received {
-                    Ok(changed) => {
-                        let data_bytes = changed.unwrap_or(data_bytes);
-                        let result = meter.backend(
-                            handle_cstore(&cmd, data_bytes.clone(), &ts_uid, backend, token.as_deref()),
-                        ).await;
-                        (data_bytes, result)
-                    }
-                    Err(e) => (data_bytes, Err(anyhow!("pipeline on_receive: {e}"))),
-                };
-                let size = data_bytes.len() as u64;
-                guard.set_op(ScpOp::Idle);
-                let status = match &store_result {
-                    Ok(_) => STATUS_SUCCESS,
-                    Err(e) => {
-                        error!(error = %e, "C-STORE processing error");
-                        STATUS_FAILURE_CANNOT_UNDERSTAND
-                    }
-                };
-                // Send C-STORE-RSP before any recording work so the peer is not blocked.
-                let rsp = build_cstore_rsp_command(
-                    &cmd.affected_sop_class, cmd.message_id, status, &cmd.affected_sop_instance,
-                );
-                if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(&mut assoc, ctx_id, rsp))) {
-                    error!(error = %e, "Failed to send C-STORE-RSP");
-                }
-                if store_result.is_ok() {
-                    meter.instance(&cmd.affected_sop_class, &cmd.affected_sop_instance);
-                    meter.bytes(size);
-                }
-                // The response is out: on_stored never delays this one, but
-                // it holds up the next request, so it counts as the
-                // operation's script time.
-                if let (Some(p), Ok(_)) = (&pipeline, &store_result)
-                    && p.has_on_stored()
-                {
-                    tokio::task::block_in_place(|| meter.script(|| p.stored(&as_instance(&data_bytes), &pipe_ctx)));
-                }
-                assoc_meter.record(&meter, OpKind::CStore, status);
-                // Off the loop, like the transfer log below: reading the
-                // patient and study out of the dataset waits for no one.
-                if let Some(audit) = transfer_audit.clone() {
-                    let (data, ts, class, ok) =
-                        (data_bytes.clone(), ts_uid.clone(), cmd.affected_sop_class.clone(), store_result.is_ok());
-                    let rewrite = pipeline_audit.clone().filter(|_| rewritten);
-                    tokio::spawn(async move {
-                        let ids = audit_ids(&data, &ts);
-                        audit.add(&ids, &class, Some(ok), reached_backend.then_some(ok));
-                        if let Some(rewrite) = rewrite.filter(|_| !ids.study_uid.is_empty()) {
-                            rewrite.add(&ids.study_uid, &class, ids.patient.as_ref(), ids.accession.as_deref(), true);
-                        }
-                    });
-                }
-                // Fire-and-forget: record transfer after response is sent.
-                // UID extraction happens inside the task (it owns data_bytes)
-                // so the association loop can receive the next message at once.
-                if let Ok(stored) = store_result {
-                    let bs = Arc::clone(guard.gateway_state());
-                    let (peer_addr, peer_aet) = guard.peer_info();
-                    let sop_instance_uid = cmd.affected_sop_instance.clone();
-                    let sop_class_uid    = cmd.affected_sop_class.clone();
-                    tokio::spawn(async move {
-                        let (final_study, final_series) = extract_transfer_uids(&data_bytes, &ts_uid);
-                        // A dropped duplicate changed nothing: no change-feed
-                        // entry, no subscription notification.
-                        if stored == Stored::New {
-                            bs.emit_subscription_event(SubscriptionEvent {
-                                study_uid:  final_study.clone(),
-                                series_uid: final_series.clone(),
-                                sop_uid:    sop_instance_uid.clone(),
-                                patient_update: false,
-                            });
-                        }
-                        bs.push_incoming(TransferEntry {
-                            seq: 0, // numbered on push
-                            sop_instance_uid,
-                            sop_class_uid,
-                            study_instance_uid: final_study,
-                            series_instance_uid: final_series,
-                            peer_aet,
-                            peer_addr,
-                            incoming: true,
-                            protocol: TransferProtocol::Dimse,
-                            time: std::time::SystemTime::now(),
-                        });
-                    });
-                }
-            }
-            AssocMessage::Release => {
-                info!(peer = %peer, "Association released");
-                assoc_meter.set_outcome(AssocOutcome::Released);
-                admission.release();
-                if let Err(e) = tokio::task::block_in_place(|| {
-                    assoc.send(&Pdu::ReleaseRP).map_err(|e| anyhow!("Release response failed: {}", e))
-                }) {
-                    warn!(error = %e, "Could not send A-RELEASE-RP (peer likely closed connection first)");
-                }
-                break;
-            }
-            AssocMessage::Abort => {
-                warn!(peer = %peer, "Association aborted by peer");
-                assoc_meter.set_outcome(AssocOutcome::PeerAborted);
-                break;
-            }
-            AssocMessage::Unknown(C_CANCEL_RQ) => {
-                // Arrived after the operation it cancels had already finished;
-                // PS3.7 has the SCP ignore it.
-                debug!(peer = %peer, "C-CANCEL-RQ for no pending operation; ignoring");
-            }
-            AssocMessage::Unknown(field) => {
-                // DIMSE-N (MPPS, Storage Commitment, …) and anything else the
-                // gateway does not implement. Silence would leave the peer
-                // blocked until its read timeout; an abort is immediate.
-                warn!(peer = %peer, command_field = %format!("{field:04X}H"),
-                      "Unsupported DIMSE command; aborting association");
-                assoc_meter.set_outcome(AssocOutcome::Aborted);
-                let _ = tokio::task::block_in_place(|| assoc.abort());
-                break;
-            }
-        }
-    }
-
-    if let Some(audit) = &transfer_audit {
-        audit.complete();
-    }
-    if let Some(audit) = &pipeline_audit {
-        audit.mark_complete();
-    }
-    Ok(())
-}
-
 /// The abstract syntaxes the SCP accepts: those of its enabled services.
 ///
 /// The storage classes serve C-GET as well as C-STORE — a C-GET's
@@ -849,70 +389,7 @@ fn accepted_abstract_syntaxes(scp: &ScpConfig) -> Vec<&str> {
     uids
 }
 
-/// Whether `uid` is on the SCP's own list — the built-in abstract syntaxes plus
-/// `extra_sop_classes` — rather than accepted only by `accept_unknown_sop_classes`.
-fn is_listed_abstract_syntax(uid: &str, scp: &ScpConfig) -> bool {
-    uid == VERIFICATION_SOP_CLASS
-        || is_supported_qr_model(uid)
-        || STORAGE_SOP_CLASSES.contains(&uid)
-        || scp.extra_sop_classes.iter().any(|s| s.trim() == uid)
-}
-
-/// Answer a request for a service switched off in `disabled_services` with
-/// 0122H, as an SCP that does not implement it would.
-fn refuse_disabled_service<S>(
-    assoc: &mut ServerAssociation<S>,
-    ctx_id: u8,
-    service: DimseService,
-    rsp: Vec<u8>,
-    meter: &OpMeter,
-) where
-    S: Read + Write + CloseSocket + Send + 'static,
-    ServerAssociation<S>: SyncAssociation<S>,
-{
-    info!(service = service.label(), "Request for a disabled service; refusing with 0122H");
-    if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp))) {
-        warn!(error = %e, "Failed to send SOP-class-not-supported response");
-    }
-}
-
-/// Answer a C-FIND/C-GET/C-MOVE on an information model the SCP does not
-/// implement (e.g. Modality Worklist) with the prepared 0122H response.
-fn refuse_unsupported_model<S>(
-    assoc: &mut ServerAssociation<S>,
-    ctx_id: u8,
-    sop_class: &str,
-    rsp: Vec<u8>,
-    meter: &OpMeter,
-) where
-    S: Read + Write + CloseSocket + Send + 'static,
-    ServerAssociation<S>: SyncAssociation<S>,
-{
-    warn!(sop_class, "Query/Retrieve request on an unsupported information model; refusing");
-    if let Err(e) = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp))) {
-        warn!(error = %e, "Failed to send SOP-class-not-supported response");
-    }
-}
-
 // ── Connection rejection ──────────────────────────────────────────────────────
-
-/// Whether `err` was caused by the socket read timeout expiring.
-///
-/// A read timeout surfaces as `TimedOut` on Windows and `WouldBlock` on Unix;
-/// both mean "no inbound data within the idle window", not a protocol fault.
-/// dicom-ul wraps the `io::Error` in its snafu error types, so walk the chain.
-fn is_idle_timeout(err: &anyhow::Error) -> bool {
-    err.chain().any(|cause| {
-        cause
-            .downcast_ref::<std::io::Error>()
-            .is_some_and(|io_err| {
-                matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                )
-            })
-    })
-}
 
 /// Turn a connection away at the association limit. The meter is recorded
 /// once the A-ASSOCIATE-RJ is out, so these show up in the Performance tab

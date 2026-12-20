@@ -20,7 +20,7 @@ nearest existing analog first. Common shapes:
 - a new operation on all backends: a `BackendTrait` method, with an answer for the
   backends that cannot do it
 - a DIMSE service: its own file in `src/dimse/scp/` or `scu/`, not more inline code in
-  `handler.rs`
+  `association.rs`
 - a DICOMweb service: a folder under `src/dicomweb/server/`
 - sending instances somewhere: a `PushDelivery` target in `src/push.rs`
 - per-instance custom behaviour for a site: a pipeline script, not Rust code

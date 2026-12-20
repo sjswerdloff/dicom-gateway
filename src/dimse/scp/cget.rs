@@ -22,15 +22,17 @@ use tracing::{debug, error, info};
 
 use crate::audit::context::TransferAudit;
 use crate::backend::{Backend, BackendTrait, InstanceData, InstanceId, RetrieveOptions};
+use crate::config::DimseService;
 use crate::dimse::{
     build_cget_rsp_command, build_cget_rsp_command_with, build_cstore_rq_command, DimseCommand,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SUCCESS,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
     STATUS_WARNING_SUBOP_INCOMPLETE, VERIFICATION_SOP_CLASS,
 };
 use crate::perf::OpMeter;
-use crate::tui::GatewayState;
+use crate::tui::{GatewayState, ScpOp};
 use crate::tui::state::{TransferEntry, TransferProtocol};
 
+use super::association::{refuse_unserved, AssocContext};
 use super::mapping::{cget_uids, query_level, split_uid_list};
 use dicom_object::InMemDicomObject;
 use super::pdu::{
@@ -39,8 +41,51 @@ use super::pdu::{
     send_command, send_data,
 };
 
+/// Answer a C-GET-RQ, failures included, and return the status sent.
+pub(super) async fn serve_cget<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx: &AssocContext<'_>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    meter: &OpMeter,
+) -> u16
+where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+           ctx_id, ts = %ts_uid, "C-GET-RQ received");
+    if refuse_unserved(assoc, ctx, DimseService::CGet, cmd, ctx_id, meter, |status| {
+        build_cget_rsp_command(&cmd.affected_sop_class, cmd.message_id, status, 0, 0, 0, 0)
+    }) {
+        return STATUS_SOP_CLASS_NOT_SUPPORTED;
+    }
+    ctx.guard.set_op(ScpOp::CGet);
+    let (peer_addr, peer_aet) = ctx.guard.peer_info();
+    let status = match handle_cget(
+        assoc, cmd, id_bytes, ctx_id, ts_uid, ctx.backend,
+        ctx.guard.gateway_state(), &peer_aet, &peer_addr, ctx.token.as_deref(), meter,
+        ctx.parties.as_ref().map(|p| p.outbound(None)),
+    ).await {
+        Ok(status) => status,
+        Err(e) => {
+            error!(error = %e, "C-GET processing error");
+            let rsp = build_cget_rsp_command_with(
+                &cmd.affected_sop_class, cmd.message_id,
+                STATUS_FAILURE_CANNOT_UNDERSTAND, [0; 4], false, Some(&e.to_string()),
+            );
+            let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)));
+            STATUS_FAILURE_CANNOT_UNDERSTAND
+        }
+    };
+    ctx.guard.set_op(ScpOp::Idle);
+    status
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_cget<S>(
+async fn handle_cget<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     id_bytes: &[u8],

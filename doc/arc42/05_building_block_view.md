@@ -117,12 +117,13 @@ Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve 
 | Module | Role |
 |---|---|
 | `run.rs` | Tokio `TcpListener`; per-peer slot claimed before the A-ASSOCIATE-RQ is read; refusals are recorded; `TCP_NODELAY` |
-| `handler.rs` | Per-connection association handler: a tokio task, each synchronous `dicom-ul` call wrapped in `block_in_place`; idle timeout; slot released before A-RELEASE-RP |
+| `handler.rs` | Accepts a connection: access control, TLS identity, negotiation, refusals at the limit |
+| `association.rs` | Runs the established association in a tokio task, each synchronous `dicom-ul` call wrapped in `block_in_place`: caller list, receive loop, refusal of services not offered, idle timeout; slot released before A-RELEASE-RP. `AssocContext` is what the services share |
 | `pdu.rs` | P-DATA assembly, transcoding to the accepted transfer syntax |
 | `cfind.rs`, `cget.rs`, `cmove.rs`, `cstore.rs`, `echo.rs` | One file per DIMSE service; C-MOVE resolves the destination (`[[move_destinations]]` or `RET<port>`) and calls `execute_push` |
 | `mapping.rs` | Identifier ↔ `FindQuery` mapping |
 
-`run.rs` builds the `PipelineRegistry` at startup and `handler.rs` looks up the pipeline for each association's called AE title (see below).
+`run.rs` builds the `PipelineRegistry` at startup and `association.rs` looks up the pipeline for each association's called AE title (see below).
 
 ### Scripted pipelines (`src/pipeline/`)
 

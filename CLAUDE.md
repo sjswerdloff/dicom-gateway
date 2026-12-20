@@ -15,8 +15,8 @@ Frontends (DIMSE SCP, DICOMweb, FHIR) reach the backends (DICOMweb server, PACS 
 DIMSE, local archive) only through `BackendTrait` / the `Backend` enum.
 
 - `src/main.rs`: startup, config watcher, restart. `src/service.rs`: Windows service.
-- `src/dimse/scp/`: inbound DIMSE. `handler.rs` runs the association, one file per
-  service. `src/dimse/scu/`: outbound DIMSE.
+- `src/dimse/scp/`: inbound DIMSE. `handler.rs` accepts a connection,
+  `association.rs` runs it, one file per service. `src/dimse/scu/`: outbound DIMSE.
 - `src/dicomweb/server/`: inbound DICOMweb, one folder per service.
   `src/dicomweb/client/`: outbound DICOMweb. Shared Part-10, JSON and media-type code
   sits directly in `src/dicomweb/`.
