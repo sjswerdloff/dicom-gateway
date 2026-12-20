@@ -5,7 +5,8 @@
 > verified on a Linux scratch archive against a real collector; not run on
 > Windows. Part C implemented 2026-12-20, unit-tested, and verified on Linux
 > with two relays, an archive and a real collector; not run on Windows. Part D
-> open.*
+> implemented 2026-12-20, unit-tested, and verified on Linux against a real
+> collector; not run on Windows.*
 
 ## Problem
 
@@ -92,8 +93,6 @@ propagate = false
 logs = false
 log_level = "warn"
 ```
-
-The keys for D are added with that part, not before.
 
 Resource attributes identify the instance: `service.name = "dicom-gateway"`,
 `service.version`, `service.instance.id` (from `config::instance_name`),
@@ -319,6 +318,18 @@ around the restart. Windows needs its own run as a service.
 
 ## Part D — Log export
 
+Built as described below, with these additions:
+
+- The export is created before `init_logging`, as it becomes a layer of it. A
+  failure is kept and reported by `telemetry::start`, once for the whole
+  section: a mistake in `[otel]` switches off all three signals.
+- The excluded targets also cover `h2`, `tower`, `tokio`, `mio` and `want`, and
+  hold even if `log_level` names one of them.
+- When the configuration is refused, the line saying so is sent before the
+  process ends. On a normal stop the export ends last, after the reason for a
+  restart or a failure is logged.
+- `attach` sets up logging too, but exports nothing.
+
 - `opentelemetry-appender-tracing` as another layer in `init_logging`, with a
   filter of its own (`log_level`).
 - **Requires part A.**
@@ -352,4 +363,4 @@ same without any change to the gateway. That is the preferred way.
 1. **What receives the data?** Part B was built for a collector or an
    OTLP-capable system. A site with Prometheus alone needs a collector in
    between, or the `/metrics` endpoint above.
-2. **Is part D wanted?** To be decided once metrics and traces are in use.
+2. ~~Is part D wanted?~~ Built, off by default.

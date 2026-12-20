@@ -489,14 +489,14 @@ pub struct FhirConfig {
 
 // ── OpenTelemetry ─────────────────────────────────────────────────────────────
 
-/// Metrics and trace export over OTLP/HTTP. Not checked by [`validate`]: a mistake here
+/// Metrics, trace and log export over OTLP/HTTP. Not checked by [`validate`]: a mistake here
 /// costs the export, never the gateway's service.
 #[derive(Clone, Deserialize)]
 pub struct OtelConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
     /// Base address of the collector, e.g. `http://collector:4318`;
-    /// `/v1/metrics` and `/v1/traces` are appended.
+    /// `/v1/metrics`, `/v1/traces` and `/v1/logs` are appended.
     #[serde(default)]
     pub endpoint: String,
     /// Sent with every export, typically a token.
@@ -522,6 +522,13 @@ pub struct OtelConfig {
     /// whatever `sample_ratio` says.
     #[serde(default)]
     pub propagate: bool,
+    /// Also send the log. Its lines name peers, AE titles, UIDs and files.
+    #[serde(default)]
+    pub logs: bool,
+    /// What of the log is sent, in the syntax of `[log] level` and
+    /// independent of it.
+    #[serde(default = "default_otel_log_level")]
+    pub log_level: String,
 }
 
 /// Without the headers' values, which are secrets.
@@ -537,12 +544,15 @@ impl std::fmt::Debug for OtelConfig {
             .field("traces", &self.traces)
             .field("sample_ratio", &self.sample_ratio)
             .field("propagate", &self.propagate)
+            .field("logs", &self.logs)
+            .field("log_level", &self.log_level)
             .finish()
     }
 }
 
 fn default_otel_interval_secs() -> u64 { 60 }
 fn default_otel_sample_ratio() -> f64 { 0.1 }
+fn default_otel_log_level() -> String { "warn".into() }
 
 // ── ATNA ──────────────────────────────────────────────────────────────────────
 

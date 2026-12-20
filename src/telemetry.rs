@@ -10,7 +10,7 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Metrics and trace export to an OpenTelemetry collector (plan 50).
+//! Metrics, trace and log export to an OpenTelemetry collector (plan 50).
 //!
 //! The measurements are the ones the Performance tab shows: [`PerfRecorder`]
 //! hands each finished operation and association to [`Instruments`] as well.
@@ -40,7 +40,7 @@ use opentelemetry::{
 };
 use opentelemetry_otlp::{MetricExporter, Protocol, RetryPolicy, SpanExporter, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::{
-    error::OTelSdkResult,
+    error::{OTelSdkError, OTelSdkResult},
     metrics::{data::ResourceMetrics, exporter::PushMetricExporter, PeriodicReader, SdkMeterProvider, Temporality},
     trace::{BatchConfigBuilder, BatchSpanProcessor, Sampler, SdkTracerProvider, SpanData},
     Resource,
@@ -52,8 +52,10 @@ use crate::{
     tui::GatewayState,
 };
 
+mod logs;
 mod traces;
 
+pub(crate) use logs::{log_export, LogExport};
 pub use traces::{ChildSpan, FinishedAssociation, FinishedRequest, OpTrace, Traces};
 
 /// How long shutdown waits for the last export. A collector that is away must
@@ -73,22 +75,31 @@ const MAX_QUEUED_SPANS: usize = 8192;
 pub(crate) struct Telemetry {
     metrics: SdkMeterProvider,
     traces: Option<SdkTracerProvider>,
+    logs: Option<LogExport>,
 }
 
 /// Start exporting, or `None` when `[otel]` is off or cannot be used; the
 /// latter is logged, and the gateway runs on without export.
 ///
+/// `logs` is what [`log_export`] returned before logging was set up.
+///
 /// Call it outside any Tokio runtime: the exporter's HTTP client is a
 /// blocking one.
-pub(crate) fn start(config: &Config, config_path: &Path, gateway: &Arc<GatewayState>) -> Option<Telemetry> {
+pub(crate) fn start(
+    config: &Config,
+    config_path: &Path,
+    gateway: &Arc<GatewayState>,
+    logs: Result<Option<LogExport>>,
+) -> Option<Telemetry> {
     let otel = config.telemetry()?;
-    match build(config, otel, config_path) {
+    match logs.and_then(|logs| build(config, otel, config_path, logs)) {
         Ok(telemetry) => {
             let meter = telemetry.metrics.meter("dicom-gateway");
             observe(&meter, config, gateway);
             let traces = telemetry.traces.as_ref().map(|t| Traces::new(t, otel.propagate));
             gateway.perf.export_to(Instruments::new(&meter, otel.peer_label, traces));
             info!(endpoint = %otel.endpoint, interval_secs = otel.interval_secs, traces = otel.traces,
+                  logs = otel.logs,
                   "Exporting over OTLP");
             Some(telemetry)
         }
@@ -102,36 +113,53 @@ pub(crate) fn start(config: &Config, config_path: &Path, gateway: &Arc<GatewaySt
 impl Telemetry {
     /// Send what is left and stop, waiting at most `limit`.
     pub(crate) fn stop(self, limit: Duration) {
-        // On a thread of its own, because the SDK's metrics provider ignores
-        // the timeout it is given.
-        let (done, finished) = mpsc::channel();
-        std::thread::spawn(move || {
+        let stopped = within(limit, move || {
             let metrics = self.metrics.shutdown();
             let traces = self.traces.map_or(Ok(()), |t| t.shutdown());
-            let _ = done.send(metrics.and(traces));
+            let logs = self.logs.map_or(Ok(()), |l| l.shutdown());
+            metrics.and(traces).and(logs)
         });
-        match finished.recv_timeout(limit) {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => warn!(error = %e, "The last measurements could not be exported"),
-            Err(_) => warn!("The last measurements were not exported in time"),
+        if let Err(e) = stopped {
+            warn!(error = %e, "The last measurements could not be exported");
         }
     }
 }
 
-fn build(config: &Config, otel: &OtelConfig, config_path: &Path) -> Result<Telemetry> {
+/// Run a shutdown on a thread of its own and wait at most `limit` for it: the
+/// SDK's metrics provider ignores the timeout it is given.
+fn within(limit: Duration, shutdown: impl FnOnce() -> OTelSdkResult + Send + 'static) -> OTelSdkResult {
+    let (done, finished) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(shutdown());
+    });
+    finished.recv_timeout(limit).unwrap_or(Err(OTelSdkError::Timeout(limit)))
+}
+
+/// Refuse values the SDK would accept or replace without a word.
+fn check(otel: &OtelConfig) -> Result<()> {
     if otel.interval_secs == 0 {
         bail!("interval_secs must be at least 1");
     }
     if !(0.0..=1.0).contains(&otel.sample_ratio) {
         bail!("sample_ratio must be between 0 and 1");
     }
-    let client = crate::backend::tls::blocking_reqwest_builder(otel.tls_ca_cert.as_deref())
+    logs::level_filter(&otel.log_level)?;
+    Ok(())
+}
+
+fn http_client(otel: &OtelConfig) -> Result<reqwest::blocking::Client> {
+    crate::backend::tls::blocking_reqwest_builder(otel.tls_ca_cert.as_deref())
         .context("tls_ca_cert")?
         .timeout(EXPORT_TIMEOUT)
         // A redirect would take the configured headers along to another host.
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .context("HTTP client")?;
+        .context("HTTP client")
+}
+
+fn build(config: &Config, otel: &OtelConfig, config_path: &Path, logs: Option<LogExport>) -> Result<Telemetry> {
+    check(otel)?;
+    let client = http_client(otel)?;
     let exporter = MetricExporter::builder()
         .with_http()
         .with_endpoint(signal_url(&otel.endpoint, "metrics")?)
@@ -160,7 +188,7 @@ fn build(config: &Config, otel: &OtelConfig, config_path: &Path) -> Result<Telem
             .build()
     });
     let metrics = SdkMeterProvider::builder().with_resource(resource).with_reader(reader).build();
-    Ok(Telemetry { metrics, traces })
+    Ok(Telemetry { metrics, traces, logs })
 }
 
 fn span_exporter(otel: &OtelConfig, client: reqwest::blocking::Client) -> Result<Quiet<SpanExporter>> {

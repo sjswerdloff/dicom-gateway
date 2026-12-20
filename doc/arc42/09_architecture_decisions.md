@@ -424,6 +424,7 @@ Renewed certificates take the same path (plan 49). A second watcher hashes the T
 - **Best effort.** Recording adds to counters in memory, and a thread of the SDK sends them. An unusable `[otel]` section costs the metrics, not the start.
 - **Traces hang on the `OpMeter` too.** It holds the operation's span; backend requests and destination associations add theirs as children. A request must carry the ID of its own span, and the SDK assigns IDs itself, so spans start live rather than from the finished record. Archive, delivery and script times stay attributes: a span per query or file would give thousands per study.
 - **Traces, and passing them on (`propagate`), are separate switches, both off by default.** Trusting a client's `traceparent` lets it decide what is sampled.
+- **Log export is a further switch, off by default, with a level of its own.** Log lines are not chosen field by field, so they name peers, AE titles and UIDs. A collector reading the log files is the preferred way. Lines from the HTTP and TLS crates are never sent, whatever the level, because sending one would produce the next.
 
 **Consequences:**
 - Switching an operation off in the Performance tab also stops its export.

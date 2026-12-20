@@ -153,7 +153,7 @@ fn stopping_sends_what_the_first_interval_had_not() {
         "endpoint = \"{address}/\"\ninterval_secs = 3600\nheaders = {{ X-Token = \"abc\" }}"
     ));
     let gateway = crate::pipeline::test_support::gateway();
-    let telemetry = start(&config, Path::new("/srv/ward7.toml"), &gateway).expect("started");
+    let telemetry = start(&config, Path::new("/srv/ward7.toml"), &gateway, Ok(None)).expect("started");
     some_work(&gateway);
     telemetry.stop(Duration::from_secs(10));
     let request = received.join().unwrap();
@@ -170,7 +170,7 @@ fn a_silent_collector_does_not_hold_up_the_stop() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let config = config(&format!("endpoint = \"http://{}\"", listener.local_addr().unwrap()));
     let gateway = crate::pipeline::test_support::gateway();
-    let telemetry = start(&config, Path::new("gw.toml"), &gateway).expect("started");
+    let telemetry = start(&config, Path::new("gw.toml"), &gateway, Ok(None)).expect("started");
     some_work(&gateway);
     let stopping = Instant::now();
     telemetry.stop(Duration::from_millis(300));
@@ -182,7 +182,7 @@ fn an_unreachable_collector_does_not_keep_the_gateway_from_starting() {
     let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     let config = config(&format!("endpoint = \"http://127.0.0.1:{port}\""));
     let gateway = crate::pipeline::test_support::gateway();
-    let telemetry = start(&config, Path::new("gw.toml"), &gateway).expect("started");
+    let telemetry = start(&config, Path::new("gw.toml"), &gateway, Ok(None)).expect("started");
     telemetry.stop(STOP_LIMIT);
 }
 
@@ -241,7 +241,7 @@ fn an_unusable_section_runs_without_metrics() {
         "endpoint = \"http://c:4318\"\ntraces = true\nsample_ratio = nan",
     ] {
         let gateway = crate::pipeline::test_support::gateway();
-        assert!(start(&config(otel), Path::new("gw.toml"), &gateway).is_none(), "{otel}");
+        assert!(start(&config(otel), Path::new("gw.toml"), &gateway, Ok(None)).is_none(), "{otel}");
         assert!(gateway.perf.telemetry().is_none());
     }
 }
@@ -250,8 +250,8 @@ fn an_unusable_section_runs_without_metrics() {
 fn off_or_absent_exports_nothing() {
     let gateway = crate::pipeline::test_support::gateway();
     let off = config("enabled = false\nendpoint = \"http://c:4318\"");
-    assert!(start(&off, Path::new("gw.toml"), &gateway).is_none());
-    assert!(start(&toml::from_str("").unwrap(), Path::new("gw.toml"), &gateway).is_none());
+    assert!(start(&off, Path::new("gw.toml"), &gateway, Ok(None)).is_none());
+    assert!(start(&toml::from_str("").unwrap(), Path::new("gw.toml"), &gateway, Ok(None)).is_none());
 }
 
 #[test]
@@ -444,7 +444,7 @@ fn traces_are_sent_next_to_the_metrics_only_when_on() {
         listener.set_nonblocking(true).unwrap();
         let config = config(&format!("endpoint = \"http://{address}\"\ntraces = {traces}\nsample_ratio = 1"));
         let gateway = crate::pipeline::test_support::gateway();
-        let telemetry = start(&config, Path::new("gw.toml"), &gateway).expect("started");
+        let telemetry = start(&config, Path::new("gw.toml"), &gateway, Ok(None)).expect("started");
         traced_find(&gateway);
         let stopped = Arc::new(AtomicBool::new(false));
         let collecting = std::thread::spawn({
@@ -474,4 +474,72 @@ fn traces_are_sent_next_to_the_metrics_only_when_on() {
         assert!(seen.contains("POST /v1/metrics "), "{seen}");
         assert_eq!(seen.contains("POST /v1/traces "), traces, "{seen}");
     }
+}
+
+/// What the log export sends of the lines written in `work`.
+fn exported_lines(level: &str, work: impl FnOnce()) -> Vec<String> {
+    use opentelemetry_sdk::logs::{InMemoryLogExporter, SdkLoggerProvider};
+    use tracing_subscriber::layer::SubscriberExt;
+    let memory = InMemoryLogExporter::default();
+    let provider = SdkLoggerProvider::builder().with_simple_exporter(memory.clone()).build();
+    let export = LogExport { provider, level: level.into() };
+    tracing::subscriber::with_default(tracing_subscriber::registry().with(export.layer().unwrap()), work);
+    memory.get_emitted_logs().unwrap().iter().map(|line| format!("{:?}", line.record)).collect()
+}
+
+#[test]
+fn the_log_is_sent_from_its_own_level_up() {
+    let lines = exported_lines("warn", || {
+        info!("a detail");
+        warn!(destination = "PACS", "a problem");
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("a problem") && lines[0].contains("PACS"), "{lines:?}");
+}
+
+#[test]
+fn lines_about_sending_are_never_sent() {
+    // Also when asked for by name.
+    let lines = exported_lines("trace,hyper_util::client=trace,reqwest=trace", || {
+        tracing::debug!(target: "hyper_util::client::legacy", "connecting");
+        tracing::debug!(target: "reqwest::connect", "connecting");
+        tracing::debug!(target: "opentelemetry-otlp", "exporting");
+        warn!(target: "rustls", "handshake");
+        tracing::trace!(target: "hyperion", "another crate");
+    });
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("another crate"));
+}
+
+#[test]
+fn a_mistake_in_the_section_stops_the_log_export_too() {
+    for otel in [
+        "endpoint = \"\"",
+        "endpoint = \"http://c:4318\"\ninterval_secs = 0",
+        "endpoint = \"http://c:4318\"\nlog_level = \"dicom_gateway=loud\"",
+    ] {
+        let config = config(&format!("{otel}\nlogs = true"));
+        let path = Path::new("gw.toml");
+        let logs = log_export(&config, path);
+        assert!(logs.is_err(), "{otel}");
+        assert!(start(&config, path, &crate::pipeline::test_support::gateway(), logs).is_none());
+    }
+    let off = config("endpoint = \"http://c:4318\"");
+    assert!(log_export(&off, Path::new("gw.toml")).unwrap().is_none());
+}
+
+/// As when the configuration is refused: stopped right after the line.
+#[test]
+fn the_last_line_before_a_stop_is_sent() {
+    use tracing_subscriber::layer::SubscriberExt;
+    let (address, received) = collector();
+    let config = config(&format!("endpoint = \"{address}\"\nlogs = true\nheaders = {{ X-Token = \"abc\" }}"));
+    let export = log_export(&config, Path::new("/srv/ward7.toml")).unwrap().expect("on");
+    let subscriber = tracing_subscriber::registry().with(export.layer().unwrap());
+    tracing::subscriber::with_default(subscriber, || error!("Refusing to start"));
+    export.stop(Duration::from_secs(10));
+    let request = received.join().unwrap();
+    assert!(request.starts_with("POST /v1/logs HTTP/1.1"), "{request}");
+    assert!(request.to_lowercase().contains("x-token: abc"));
+    assert!(request.contains("Refusing to start") && request.contains("ward7"), "{request}");
 }
