@@ -221,6 +221,9 @@ async fn serve(
     // Closed first, so nothing new is admitted while the open ones finish.
     drop(listener);
     drain(&mut associations, DRAIN_PROGRESS_EVERY).await;
+    // Then what the associations started that outlives them: close hooks and
+    // the instances pipelines emitted. Their senders were told it succeeded.
+    wait_for_pipelines(&pipelines, DRAIN_PROGRESS_EVERY).await;
 
     info!("DICOM SCP stopped");
     Ok(())
@@ -247,6 +250,27 @@ async fn drain(associations: &mut JoinSet<()>, progress_every: Duration) {
         }
     }
     info!("All open associations have finished");
+}
+
+/// Wait until no pipeline has a close hook running or an emitted instance not
+/// yet stored, saying how much remains every `progress_every`.
+async fn wait_for_pipelines(pipelines: &PipelineRegistry, progress_every: Duration) {
+    if pipelines.pending() == 0 {
+        return;
+    }
+    info!(pending = pipelines.pending(), "Waiting for pipeline close hooks and emitted instances");
+    let idle = pipelines.wait_idle();
+    tokio::pin!(idle);
+    let mut progress = tokio::time::interval_at(tokio::time::Instant::now() + progress_every, progress_every);
+    loop {
+        tokio::select! {
+            () = &mut idle => break,
+            _ = progress.tick() => {
+                info!(pending = pipelines.pending(), "Still waiting for pipeline work to finish");
+            }
+        }
+    }
+    info!("Pipeline work has finished");
 }
 
 /// A handler that returned has already logged its own error; only a panic or
@@ -381,5 +405,100 @@ mod tests {
             .unwrap();
         assert!(started.elapsed() < Duration::from_secs(5), "ended by the 1 s idle timeout, not something slower");
         drop(silent);
+    }
+
+    /// An instance a close hook emits is stored before `serve` returns, so
+    /// a restart does not lose it after the sender saw a clean release.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_waits_for_what_a_close_hook_emits() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("hooks.rhai"),
+            r#"
+            fn on_association_closed(ctx) {
+                let ds = new_dataset();
+                ds.set("SOPClassUID", "1.2.840.10008.5.1.4.1.1.7");
+                ds.set("SOPInstanceUID", "1.2.3.90");
+                ds.set("StudyInstanceUID", "1.2.3");
+                ctx.emit(ds);
+            }
+            "#,
+        )
+        .unwrap();
+        let mut cfg = config("");
+        cfg.frontend.scp.pipelines = vec![crate::config::PipelineConfig {
+            ae_title: "SCRIPTED".to_string(),
+            script: dir.path().join("hooks.rhai"),
+            files: None,
+            params: Default::default(),
+        }];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, cfg, Arc::new(backend), stop_rx, test_gateway()));
+
+        let (established, wait_established) = mpsc::channel();
+        let (go_on, wait_go) = mpsc::channel::<()>();
+        let scu = std::thread::spawn(move || {
+            let mut scu = scu_cfg(addr.port());
+            scu.called_ae_title = "SCRIPTED".to_string();
+            let assoc = establish_association_cstore(&scu, &[(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())], None)
+                .unwrap();
+            established.send(()).unwrap();
+            wait_go.recv().unwrap();
+            crate::test_support::release_ok(assoc.release());
+        });
+
+        tokio::task::spawn_blocking(move || wait_established.recv().unwrap()).await.unwrap();
+        stop.send(true).unwrap();
+        go_on.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("serve returned")
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || scu.join()).await.unwrap().unwrap();
+
+        // No sleep: whatever was emitted must already be stored.
+        let stored: Vec<String> = store_calls.lock().unwrap().iter().map(|c| c.sop_instance_uid.clone()).collect();
+        assert_eq!(stored, ["1.2.3.90"]);
+    }
+
+    /// The same after the association is established: dicom-ul's establish()
+    /// replaces the socket's read timeout, so the idle timeout must be passed
+    /// to it as an association option (Cora's reproduction on #23).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_with_an_established_silent_association_ends_at_the_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let cfg = config("[frontend.scp]\nidle_timeout_secs = 1\n");
+        let server = tokio::spawn(serve(listener, cfg, Arc::new(backend), stop_rx, test_gateway()));
+
+        let (established, wait_established) = mpsc::channel();
+        let (finished, wait_finished) = mpsc::channel::<()>();
+        let scu = std::thread::spawn(move || {
+            let assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())],
+                None,
+            )
+            .unwrap();
+            established.send(()).unwrap();
+            // Hold the association open and say nothing until the test is done.
+            let _ = wait_finished.recv();
+            drop(assoc);
+        });
+
+        tokio::task::spawn_blocking(move || wait_established.recv().unwrap()).await.unwrap();
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(10), server).await;
+        finished.send(()).unwrap();
+        scu.join().unwrap();
+        ended.expect("the idle timeout ended the established association").unwrap().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "ended by the 1 s idle timeout, not something slower");
     }
 }

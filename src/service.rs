@@ -100,12 +100,16 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     // Set only by the config and certificate watchers. An SCM Stop/Shutdown goes through the
     // control handler instead, so a normal stop still exits 0 and stays down.
     let restart_requested = Arc::new(AtomicBool::new(false));
+    // Set by an SCM Stop/Shutdown; wins over a restart already draining.
+    let stop_requested = Arc::new(AtomicBool::new(false));
+    let stop_requested2 = Arc::clone(&stop_requested);
 
     let status_handle = service_control_handler::register(
         service_name(&instance),
         move |control| match control {
             ServiceControl::Stop | ServiceControl::Shutdown => {
                 info!("Service stop requested by SCM");
+                stop_requested2.store(true, Ordering::SeqCst);
                 stop_tx2.send(true).ok();
                 ServiceControlHandlerResult::NoError
             }
@@ -241,7 +245,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let exit_code = match result {
         // A clean stop the SCM should undo: the failure actions (with the
         // non-crash flag) start the service again with the new config.
-        Ok(()) if restart_requested.load(Ordering::SeqCst) => {
+        Ok(()) if crate::restart_wanted(&restart_requested, &stop_requested) => {
             info!("Configuration or certificate files changed — stopping so the SCM restarts the service");
             ServiceExitCode::ServiceSpecific(RESTART_EXIT_CODE)
         }
