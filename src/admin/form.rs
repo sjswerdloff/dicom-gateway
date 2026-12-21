@@ -13,10 +13,11 @@
 //! The configuration form: a description of the fields, and the two directions
 //! between that description and a [`ConfigDraft`].
 //!
-//! Both directions live in this one file on purpose. A field named in `fields()`
-//! but missing from `apply()` would render as an input that silently discards
-//! what the operator typed, and the two lists only stay in step by sitting next
-//! to each other.
+//! Each sub-tab is a pair of functions next to each other: one builds its
+//! [`Section`], `apply_…` reads the same fields back. A field rendered but
+//! missing from its `apply_…` would be an input that silently discards what
+//! the operator typed, and the two lists only stay in step by sitting side by
+//! side.
 //!
 //! The draft itself is the library's, shared with the tray's certificate
 //! dialog — this module is only the web presentation of it.
@@ -419,577 +420,691 @@ fn apply_services<T: Copy>(
     names: &[&str],
     services: &[T],
     id: fn(T) -> &'static str,
-    form: &HashMap<String, String>,
+    f: &Submitted,
 ) {
     for (name, service) in names.iter().zip(services) {
-        switches.set_enabled(id(*service), form.contains_key(*name));
+        switches.set_enabled(id(*service), f.checked(name));
     }
 }
 
 /// Every editable field, grouped as the page lays them out.
 pub fn sections(d: &ConfigDraft) -> Vec<Section> {
     vec![
-        Section {
-            key: "frontend.mode",
-            group: Group::Frontend,
-            title: "Mode",
-            reason: "",
-            when: &[],
-            note: "What this gateway accepts.",
-            fields: vec![
-                select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
-                    "\"both\" requires the archive backend"),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "frontend.dimse",
-            group: Group::Frontend,
-            title: "DIMSE Frontend",
-            reason: "Only when the Frontend Mode is “dimse” or “both”",
-            when: DIMSE_FRONTEND,
-            note: "",
-            fields: vec![
-                text("scp.ae_title", "AE title", &d.scp.ae_title, ""),
-                text("scp.host", "Host", &d.scp.host, "0.0.0.0 listens on every interface"),
-                number("scp.port", "Port", &d.scp.port, ""),
-                number("scp.max_pdu", "Max PDU length", &d.scp.max_pdu, "bytes"),
-                number("scp.max_assoc", "Max associations", &d.scp.max_assoc, ""),
-                number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
-                    "blank shares the pool between peers; 0 disables the cap"),
-                number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
-                list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
-                    "one UID per line — private storage classes to accept besides the built-in set"),
-                boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
-                    d.scp.accept_unknown_sop_classes,
-                    "accept every proposed abstract syntax; unsupported services are refused per request"),
-                number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
-                    "parallel C-STORE associations per C-MOVE; a destination may override it"),
-            ],
-            subsection: Some(Subsection {
-                title: "Services",
-                note: "Unticked services are not accepted at association negotiation, and are \
-                       answered 0122H (SOP Class not supported) if requested anyway.",
-                fields: service_fields(&SCP_SERVICE_FIELDS, &DimseService::ALL,
-                    DimseService::id, DimseService::label, &d.scp.services),
-            }),
-        },
-        Section {
-            key: PIPELINES_KEY,
-            group: Group::Frontend,
-            title: "Pipelines",
-            reason: "Only when the Frontend Mode is “dimse” or “both”",
-            when: DIMSE_FRONTEND,
-            note: "Extra AE titles whose instances run through a script on their way to the backend (alpha). Associations to any other AE title are not affected.",
-            fields: Vec::new(),
-            subsection: None,
-        },
-        Section {
-            key: "frontend.dicomweb",
-            group: Group::Frontend,
-            title: "DICOMWeb Frontend",
-            reason: "Only when the Frontend Mode is “dicom_web” or “both”",
-            when: DICOMWEB_FRONTEND,
-            note: "",
-            fields: vec![
-                text("frontend.bind_addr", "Bind address", &d.frontend.bind_addr, ""),
-                text("frontend.path", "Mount path", &d.frontend.path, ""),
-                number("frontend.max_concurrent_requests", "Max concurrent requests",
-                    &d.frontend.max_concurrent_requests, "0 disables the cap"),
-                number("frontend.max_concurrent_requests_per_client", "Max per client",
-                    &d.frontend.max_concurrent_requests_per_client,
-                    "blank shares the cap between clients; 0 disables it"),
-                text("frontend.public_url", "Public URL", &d.frontend.public_url,
-                    "the URL clients reach this service at, mount path included — needed behind a \
-                     reverse proxy for WADO-RS metadata; blank uses the request's Host"),
-                list("frontend.cors_allowed_origins", "CORS origins", &d.frontend.cors_allowed_origins,
-                    "one origin per line, e.g. http://localhost:3000 for a browser viewer; blank sends no CORS headers"),
-                select("frontend.encoding", "Encoding", FRONTEND_ENCODINGS, d.frontend.encoding,
-                    "what the frontend serves and accepts: binary is Part-10 (WADO-RS instances, STOW-RS of \
-                     application/dicom); json is DICOM JSON (metadata, bulk data, frames, JSON STOW-RS). \
-                     QIDO-RS is JSON either way"),
-            ],
-            subsection: Some(Subsection {
-                title: "Services",
-                note: "Unticked services have no routes: they answer 404, or 405 where another \
-                       method shares the path, and are left out of OPTIONS and the capabilities document.",
-                fields: service_fields(&DICOMWEB_FRONTEND_SERVICE_FIELDS,
-                    &DicomWebService::FRONTEND, DicomWebService::id, DicomWebService::label,
-                    &d.frontend.services),
-            }),
-        },
-        Section {
-            key: "frontend.fhir",
-            group: Group::Frontend,
-            title: "FHIR",
-            reason: "Only when the Backend Mode is “archive”",
-            when: ARCHIVE_BACKEND,
-            note: "Requires the Archive Backend.",
-            fields: vec![
-                boolean("fhir.enabled", "Enabled", d.fhir.enabled, ""),
-                select("fhir.mode", "Mode", FHIR_MODES, d.fhir.mode, "").when(FHIR_ON),
-                text("fhir.path", "Mount path", &d.fhir.path, "").when(FHIR_LOCAL),
-                text("fhir.dicomweb_host", "DICOMWeb host", &d.fhir.dicomweb_host,
-                    "host embedded in ImagingStudy.endpoint").when(FHIR_LOCAL),
-                text("fhir.endpoint", "Remote endpoint", &d.fhir.endpoint, "").when(FHIR_REMOTE),
-                path("fhir.tls_ca_cert", "CA certificate", &d.fhir.tls_ca_cert, "").when(FHIR_REMOTE),
-                path("fhir.tls_client_cert", "Client certificate", &d.fhir.tls_client_cert, "").when(FHIR_REMOTE),
-                path("fhir.tls_client_key", "Client key", &d.fhir.tls_client_key, "").when(FHIR_REMOTE),
-                boolean("fhir.oauth_enabled", "OAuth 2.0", d.fhir.oauth_enabled, "").when(FHIR_REMOTE),
-                text("fhir.token_endpoint", "Token endpoint", &d.fhir.token_endpoint, "").when(FHIR_OAUTH),
-                path("fhir.oauth_tls_ca_cert", "OAuth CA certificate", &d.fhir.oauth_tls_ca_cert, "").when(FHIR_OAUTH),
-                text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
-                secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "frontend.auth",
-            group: Group::Frontend,
-            title: "Authentication",
-            reason: "",
-            when: &[],
-            note: "JWT clients for the DICOMWeb Frontend — not the accounts that sign in here.",
-            fields: vec![
-                boolean("auth.enabled", "Enabled", d.auth.enabled, ""),
-                select("auth.mode", "Mode", AUTH_MODES, d.auth.mode, "").when(AUTH_ON),
-                secret("auth.secret_key", "Signing key", &d.auth.secret_key,
-                    "32 bytes of hex; generated on save when blank").when(AUTH_ON),
-                boolean("auth.bind_identity", "Bind tokens to their client", d.auth.bind_identity,
-                    "a DIMSE caller's AE title, and a client certificate's common name, must equal the AE title the token was issued for").when(AUTH_ON),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "frontend.tls",
-            group: Group::Frontend,
-            title: "TLS",
-            reason: "",
-            when: &[],
-            note: "Shared by both listeners.",
-            fields: vec![
-                path("frontend.tls_cert", "Certificate", &d.frontend.tls_cert, ""),
-                path("frontend.tls_key", "Private key", &d.frontend.tls_key, ""),
-                select("frontend.tls_version_mode", "Protocol versions",
-                    FRONTEND_TLS_VERSION_MODE_LABELS, d.frontend.tls_version_mode, ""),
-                boolean("frontend.tls_dimse_enabled", "TLS for DIMSE", d.frontend.tls_dimse_enabled, ""),
-                boolean("frontend.tls_dicomweb_enabled", "TLS for DICOMWeb", d.frontend.tls_dicomweb_enabled, ""),
-                path("frontend.tls_client_ca", "Client CA bundle", &d.frontend.tls_client_ca,
-                    "required when either client-certificate mode is not \"off\""),
-                path("frontend.tls_crl", "Revocation list (CRL)", &d.frontend.tls_crl,
-                    "written by the Clients page; a client certificate listed here is refused"),
-                select("frontend.tls_client_auth_dimse", "Client certs (DIMSE)",
-                    FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dimse, ""),
-                select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
-                    FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "backend.mode",
-            group: Group::Backend,
-            title: "Mode",
-            reason: "",
-            when: &[],
-            note: "Where this gateway sends what it accepts.",
-            fields: vec![
-                select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "backend.dimse",
-            group: Group::Backend,
-            title: "DIMSE Backend",
-            reason: "Only when the Backend Mode is “dimse”",
-            when: DIMSE_BACKEND,
-            note: "Used when the Backend Mode is \"dimse\".",
-            fields: vec![
-                text("dimse_client.host", "Host", &d.dimse_client.host, ""),
-                number("dimse_client.port", "Port", &d.dimse_client.port, ""),
-                text("dimse_client.calling_aet", "Calling AE title", &d.dimse_client.calling_aet, ""),
-                text("dimse_client.called_aet", "Called AE title", &d.dimse_client.called_aet, ""),
-                number("dimse_client.max_connections", "Max connections", &d.dimse_client.max_connections, ""),
-                number("dimse_client.acquire_timeout_secs", "Acquire timeout",
-                    &d.dimse_client.acquire_timeout_secs, "seconds"),
-                number("dimse_client.max_pdu", "Max PDU length", &d.dimse_client.max_pdu, "bytes"),
-                number("dimse_client.parallel_retrieve_threshold", "Parallel retrieve from",
-                    &d.dimse_client.parallel_retrieve_threshold, "instances (0 = never)"),
-                number("dimse_client.retrieve_associations", "Retrieve associations",
-                    &d.dimse_client.retrieve_associations, ""),
-                number("dimse_client.idle_association_secs", "Keep idle associations",
-                    &d.dimse_client.idle_association_secs, "seconds, C-FIND/C-ECHO (0 = never)"),
-                select("dimse_client.retrieve_method", "Retrieve method", RETRIEVE_METHODS,
-                    d.dimse_client.retrieve_method, ""),
-                text("dimse_client.move_aet", "C-MOVE destination AE", &d.dimse_client.move_aet, "")
-                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
-                number("dimse_client.move_port", "C-MOVE listen port", &d.dimse_client.move_port, "")
-                    .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
-                list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
-                    "one UID per line — private storage classes to propose besides the built-in set"),
-            ].into_iter().chain(retrieve_cache_fields(
-                ["dimse_client.retrieve_cache", "dimse_client.retrieve_cache_max_bytes",
-                 "dimse_client.retrieve_cache_idle_secs", "dimse_client.retrieve_cache_max_age_secs"],
-                &d.dimse_client.cache, DIMSE_BACKEND, DIMSE_BACKEND_CACHE,
-            )).chain([
-                secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token,
-                    "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
-                     ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
-                boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
-                text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
-                path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
-                path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
-                path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
-            ]).collect(),
-            subsection: Some(Subsection {
-                title: "Services",
-                note: "The gateway never asks the PACS for an unticked service; an operation \
-                       that needs one fails.",
-                fields: service_fields(&DIMSE_BACKEND_SERVICE_FIELDS, &DimseService::ALL,
-                    DimseService::id, DimseService::label, &d.dimse_client.services),
-            }),
-        },
-        Section {
-            key: "backend.dicomweb",
-            group: Group::Backend,
-            title: "DICOMWeb Backend",
-            reason: "Only when the Backend Mode is “dicom_web”",
-            when: DICOMWEB_BACKEND,
-            note: "Used when the Backend Mode is \"dicom_web\".",
-            fields: vec![
-                text("dw_backend.endpoint", "Endpoint", &d.dw_backend.endpoint, ""),
-                text("dw_backend.path", "Path", &d.dw_backend.path, ""),
-                secret("dw_backend.auth_token", "Bearer token", &d.dw_backend.auth_token,
-                    "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
-                     ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
-                boolean("dw_backend.use_tls", "Use TLS", d.dw_backend.use_tls, ""),
-                text("dw_backend.tls_server_name", "Server name", &d.dw_backend.tls_server_name, "").when(DICOMWEB_BACKEND_TLS),
-                path("dw_backend.tls_ca_cert", "CA certificate", &d.dw_backend.tls_ca_cert, "").when(DICOMWEB_BACKEND_TLS),
-                path("dw_backend.tls_client_cert", "Client certificate", &d.dw_backend.tls_client_cert, "").when(DICOMWEB_BACKEND_TLS),
-                path("dw_backend.tls_client_key", "Client key", &d.dw_backend.tls_client_key, "").when(DICOMWEB_BACKEND_TLS),
-                number("dw_backend.parallel_retrieve_threshold", "Parallel retrieve threshold",
-                    &d.dw_backend.parallel_retrieve_threshold, "blank disables parallel retrieval"),
-                number("dw_backend.max_parallel_connections", "Max parallel connections",
-                    &d.dw_backend.max_parallel_connections, ""),
-                select("dw_backend.encoding", "Encoding", BACKEND_ENCODINGS, d.dw_backend.encoding,
-                    "binary exchanges Part-10 as it is; json retrieves via metadata and bulk data and \
-                     stores via JSON STOW-RS, converting each instance — not byte-identical \
-                     (DS formatting, character set)"),
-                number("dw_backend.acquire_timeout_secs", "Acquire timeout",
-                    &d.dw_backend.acquire_timeout_secs, "seconds"),
-            ].into_iter().chain(retrieve_cache_fields(
-                ["dw_backend.retrieve_cache", "dw_backend.retrieve_cache_max_bytes",
-                 "dw_backend.retrieve_cache_idle_secs", "dw_backend.retrieve_cache_max_age_secs"],
-                &d.dw_backend.cache, DICOMWEB_BACKEND_BINARY_JSON, DICOMWEB_BACKEND_CACHE,
-            )).collect(),
-            subsection: Some(Subsection {
-                title: "Services",
-                note: "The gateway never asks the server for an unticked service; an operation \
-                       that needs one fails.",
-                fields: service_fields(&DICOMWEB_BACKEND_SERVICE_FIELDS,
-                    &DicomWebService::BACKEND, DicomWebService::id, DicomWebService::label,
-                    &d.dw_backend.services),
-            }),
-        },
-        Section {
-            key: "backend.archive",
-            group: Group::Backend,
-            title: "Archive",
-            reason: "Only when the Backend Mode is “archive”",
-            when: ARCHIVE_BACKEND,
-            note: "Used when the Backend Mode is \"archive\".",
-            fields: vec![
-                path("archive.dir", "Directory", &d.archive.dir, ""),
-                boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
-                    "off admits only the allowed callers below"),
-                boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
-                boolean("archive.allow_patient_edit", "Allow patient editing", d.archive.allow_patient_edit,
-                    "correct, merge and move patients on the Patients page"),
-                boolean("archive.changes", "Change feed", d.archive.changes, ""),
-                number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
-                    "0 keeps them all"),
-            ],
-            subsection: Some(Subsection {
-                title: "Archive browser",
-                note: "A page on its own port that searches the archive by patient name or ID, \
-                       shows patient → study → series → instance, and can send, delete and \
-                       show the content of what it finds; deleting follows Allow delete \
-                       above. There is no login: anyone who can reach its address can read \
-                       and delete every study, so keep it on loopback.",
-                fields: vec![
-                    boolean("archive.browser", "Serve the browser", d.archive.browser, ""),
-                    text("archive.browser_bind_addr", "Address", &d.archive.browser_bind_addr,
-                        "address:port").when(ARCHIVE_BROWSER),
-                ],
-            }),
-        },
-        Section {
-            key: "logging",
-            group: Group::Logging,
-            title: "Logging",
-            reason: "",
-            when: &[],
-            note: "",
-            fields: vec![
-                select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
-                boolean("log.file", "Write log files", d.log.file, ""),
-            ],
-            subsection: None,
-        },
-        Section {
-            key: "logging.performance",
-            group: Group::Logging,
-            title: "Performance",
-            reason: "",
-            when: &[],
-            note: "Operations the Performance tab records. The change feed is off by default: \
-                   clients poll it continuously. The tab itself can switch a kind on or off \
-                   until the next restart.",
-            fields: PERF_FIELDS
-                .iter()
-                .zip(PERF_OPERATIONS)
-                .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
-                .collect(),
-            subsection: None,
-        },
-        Section {
-            key: "logging.audit",
-            group: Group::Logging,
-            title: "Audit trail",
-            reason: "",
-            when: &[],
-            note: "IHE ATNA audit records of every operation on patient data and every security \
-                   event. Saving this page is itself recorded, including switching the audit \
-                   trail off. Records are read on the Audit page; with mutual TLS required, \
-                   only by accounts with audit_reader = true in the configuration file.",
-            fields: vec![
-                boolean("atna.enforce", "Require mutual TLS (ITI-19)", d.atna.enforce,
-                    "refuse to save or start unless every connection carrying patient data is TLS \
-                     with client certificates; the save names each one that is not. Also limits \
-                     the Audit page to audit_reader accounts"),
-                text("atna.audit_source_id", "Audit source ID", &d.atna.audit_source_id,
-                    "names this gateway in every record; blank uses the Name, else the host name"),
-                text("atna.enterprise_site_id", "Site", &d.atna.enterprise_site_id, "e.g. the hospital's name"),
-                boolean("atna.repository", "Keep an audit repository", d.atna.repository,
-                    "store the records in this gateway, searchable on the Audit page"),
-                path("atna.repository_db", "Database", &d.atna.repository_db,
-                    "blank: audit/<instance>.db next to the configuration").when(AUDIT_REPOSITORY),
-                number("atna.retain_days", "Keep records for", &d.atna.retain_days,
-                    "days; 0 keeps them all").when(AUDIT_REPOSITORY),
-                text("atna.listen_tls", "Receive over TLS", &d.atna.listen_tls,
-                    "address:port, e.g. 0.0.0.0:6514; other systems send their records here (ITI-20). \
-                     Uses the frontend certificate and requires a client certificate from the \
-                     frontend's client CA. Blank: do not receive").when(AUDIT_REPOSITORY),
-                text("atna.listen_udp", "Receive over UDP", &d.atna.listen_udp,
-                    "address:port, e.g. 0.0.0.0:514; neither encrypted nor authenticated, refused \
-                     with mutual TLS required. Blank: do not receive").when(AUDIT_REPOSITORY),
-                text("atna.allowed_networks", "Accept senders from", &d.atna.allowed_networks,
-                    "networks, comma separated, e.g. 10.20.0.0/16, 192.0.2.7; blank accepts every \
-                     sender").when(AUDIT_REPOSITORY),
-            ],
-            subsection: Some(Subsection {
-                title: "Send to an Audit Record Repository",
-                note: "Every record is also sent as syslog (ITI-20). Records wait in a spool \
-                       on disk while the repository cannot be reached and are sent once it can.",
-                fields: vec![
-                    boolean("atna.sender", "Send records", d.atna.sender, ""),
-                    text("atna.host", "Host", &d.atna.host, "").when(AUDIT_SENDER),
-                    number("atna.port", "Port", &d.atna.port, "blank: 6514 for TLS, 514 for UDP").when(AUDIT_SENDER),
-                    select("atna.transport", "Transport", AUDIT_TRANSPORTS, d.atna.transport,
-                        "tls is RFC 5425; udp (RFC 5426) is neither encrypted nor authenticated").when(AUDIT_SENDER),
-                    path("atna.tls_ca_cert", "CA certificate", &d.atna.tls_ca_cert,
-                        "the repository's CA or certificate; blank trusts the system store").when(AUDIT_SENDER_TLS),
-                    path("atna.tls_client_cert", "Client certificate", &d.atna.tls_client_cert,
-                        "blank presents the frontend's TLS certificate").when(AUDIT_SENDER_TLS),
-                    path("atna.tls_client_key", "Client key", &d.atna.tls_client_key, "").when(AUDIT_SENDER_TLS),
-                    number("atna.spool_max_bytes", "Spool size", &d.atna.spool_max_bytes,
-                        "bytes; beyond it new records are not sent, and that is itself recorded").when(AUDIT_SENDER),
-                ],
-            }),
-        },
-        Section {
-            key: "general",
-            group: Group::General,
-            title: "General",
-            reason: "",
-            when: &[],
-            note: "",
-            fields: vec![
-                text("name", "Name", &d.name,
-                    "Shown on this instance's web pages next to the configuration file name"),
-                boolean("render.enabled", "Render images", d.render.enabled,
-                    "decode pixel data to JPEG/PNG for viewing (archive browser, WADO-RS /rendered); off saves CPU and memory"),
-            ],
-            subsection: None,
-        },
+        frontend_mode(d),
+        frontend_dimse(d),
+        pipelines(),
+        frontend_dicomweb(d),
+        fhir(d),
+        frontend_auth(d),
+        frontend_tls(d),
+        backend_mode(d),
+        backend_dimse(d),
+        backend_dicomweb(d),
+        archive(d),
+        logging(d),
+        performance(d),
+        audit(d),
+        general(d),
     ]
 }
 
 /// Copy submitted values into the draft.
-///
-/// Unchecked checkboxes are not submitted at all, so every boolean is read as
-/// "present means true" rather than looked up for a value.
 pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
-    let s = |key: &str| form.get(key).cloned();
-    let b = |key: &str| form.contains_key(key);
-    let i = |key: &str| form.get(key).and_then(|v| v.parse::<usize>().ok());
-
-    macro_rules! text_field {
-        ($key:literal => $($field:tt)+) => {
-            if let Some(v) = s($key) { d.$($field)+ = v; }
-        };
-    }
-    macro_rules! index_field {
-        ($key:literal, $labels:expr => $($field:tt)+) => {
-            if let Some(v) = i($key) && v < $labels.len() { d.$($field)+ = v; }
-        };
-    }
-
-    text_field!("name" => name);
-    d.render.enabled = b("render.enabled");
-    index_field!("frontend.mode", FRONTEND_MODES => frontend.mode);
-    text_field!("scp.ae_title" => scp.ae_title);
-    text_field!("scp.host" => scp.host);
-    text_field!("scp.port" => scp.port);
-    text_field!("scp.max_pdu" => scp.max_pdu);
-    text_field!("scp.max_assoc" => scp.max_assoc);
-    text_field!("scp.max_assoc_per_peer" => scp.max_assoc_per_peer);
-    text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
-    text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
-    d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
-    text_field!("scp.cmove_associations" => scp.cmove_associations);
-
-    text_field!("frontend.bind_addr" => frontend.bind_addr);
-    text_field!("frontend.path" => frontend.path);
-    text_field!("frontend.max_concurrent_requests" => frontend.max_concurrent_requests);
-    text_field!("frontend.max_concurrent_requests_per_client" => frontend.max_concurrent_requests_per_client);
-    text_field!("frontend.public_url" => frontend.public_url);
-    text_field!("frontend.cors_allowed_origins" => frontend.cors_allowed_origins);
-    index_field!("frontend.encoding", FRONTEND_ENCODINGS => frontend.encoding);
-
-    text_field!("frontend.tls_cert" => frontend.tls_cert);
-    text_field!("frontend.tls_key" => frontend.tls_key);
-    text_field!("frontend.tls_client_ca" => frontend.tls_client_ca);
-    text_field!("frontend.tls_crl" => frontend.tls_crl);
-    index_field!("frontend.tls_version_mode", FRONTEND_TLS_VERSION_MODE_LABELS => frontend.tls_version_mode);
-    index_field!("frontend.tls_client_auth_dimse", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dimse);
-    index_field!("frontend.tls_client_auth_dicomweb", FRONTEND_CLIENT_AUTH_MODES => frontend.tls_client_auth_dicomweb);
-    d.frontend.tls_dimse_enabled = b("frontend.tls_dimse_enabled");
-    d.frontend.tls_dicomweb_enabled = b("frontend.tls_dicomweb_enabled");
-
-    index_field!("backend.mode", BACKEND_MODES => backend.mode);
-
-    text_field!("archive.dir" => archive.dir);
-    text_field!("archive.changes_retain" => archive.changes_retain);
-    d.archive.accept_any_aet = b("archive.accept_any_aet");
-    d.archive.allow_delete = b("archive.allow_delete");
-    d.archive.allow_patient_edit = b("archive.allow_patient_edit");
-    d.archive.changes = b("archive.changes");
-    d.archive.browser = b("archive.browser");
-    text_field!("archive.browser_bind_addr" => archive.browser_bind_addr);
-
-    text_field!("dw_backend.endpoint" => dw_backend.endpoint);
-    text_field!("dw_backend.path" => dw_backend.path);
-    text_field!("dw_backend.auth_token" => dw_backend.auth_token);
-    text_field!("dw_backend.tls_server_name" => dw_backend.tls_server_name);
-    text_field!("dw_backend.tls_ca_cert" => dw_backend.tls_ca_cert);
-    text_field!("dw_backend.tls_client_cert" => dw_backend.tls_client_cert);
-    text_field!("dw_backend.tls_client_key" => dw_backend.tls_client_key);
-    text_field!("dw_backend.parallel_retrieve_threshold" => dw_backend.parallel_retrieve_threshold);
-    text_field!("dw_backend.max_parallel_connections" => dw_backend.max_parallel_connections);
-    text_field!("dw_backend.acquire_timeout_secs" => dw_backend.acquire_timeout_secs);
-    d.dw_backend.use_tls = b("dw_backend.use_tls");
-    index_field!("dw_backend.encoding", BACKEND_ENCODINGS => dw_backend.encoding);
-    d.dw_backend.cache.retrieve_cache = b("dw_backend.retrieve_cache");
-    text_field!("dw_backend.retrieve_cache_max_bytes" => dw_backend.cache.retrieve_cache_max_bytes);
-    text_field!("dw_backend.retrieve_cache_idle_secs" => dw_backend.cache.retrieve_cache_idle_secs);
-    text_field!("dw_backend.retrieve_cache_max_age_secs" => dw_backend.cache.retrieve_cache_max_age_secs);
-
-    text_field!("dimse_client.host" => dimse_client.host);
-    text_field!("dimse_client.port" => dimse_client.port);
-    text_field!("dimse_client.calling_aet" => dimse_client.calling_aet);
-    text_field!("dimse_client.called_aet" => dimse_client.called_aet);
-    text_field!("dimse_client.max_connections" => dimse_client.max_connections);
-    text_field!("dimse_client.acquire_timeout_secs" => dimse_client.acquire_timeout_secs);
-    text_field!("dimse_client.max_pdu" => dimse_client.max_pdu);
-    text_field!("dimse_client.parallel_retrieve_threshold" => dimse_client.parallel_retrieve_threshold);
-    text_field!("dimse_client.retrieve_associations" => dimse_client.retrieve_associations);
-    text_field!("dimse_client.idle_association_secs" => dimse_client.idle_association_secs);
-    text_field!("dimse_client.move_aet" => dimse_client.move_aet);
-    text_field!("dimse_client.move_port" => dimse_client.move_port);
-    text_field!("dimse_client.auth_token" => dimse_client.auth_token);
-    text_field!("dimse_client.extra_sop_classes" => dimse_client.extra_sop_classes);
-    d.dimse_client.cache.retrieve_cache = b("dimse_client.retrieve_cache");
-    text_field!("dimse_client.retrieve_cache_max_bytes" => dimse_client.cache.retrieve_cache_max_bytes);
-    text_field!("dimse_client.retrieve_cache_idle_secs" => dimse_client.cache.retrieve_cache_idle_secs);
-    text_field!("dimse_client.retrieve_cache_max_age_secs" => dimse_client.cache.retrieve_cache_max_age_secs);
-    text_field!("dimse_client.tls_server_name" => dimse_client.tls_server_name);
-    text_field!("dimse_client.tls_ca_cert" => dimse_client.tls_ca_cert);
-    text_field!("dimse_client.tls_client_cert" => dimse_client.tls_client_cert);
-    text_field!("dimse_client.tls_client_key" => dimse_client.tls_client_key);
-    index_field!("dimse_client.retrieve_method", RETRIEVE_METHODS => dimse_client.retrieve_method);
-    d.dimse_client.use_tls = b("dimse_client.use_tls");
-
-    text_field!("fhir.path" => fhir.path);
-    text_field!("fhir.dicomweb_host" => fhir.dicomweb_host);
-    text_field!("fhir.endpoint" => fhir.endpoint);
-    text_field!("fhir.tls_ca_cert" => fhir.tls_ca_cert);
-    text_field!("fhir.tls_client_cert" => fhir.tls_client_cert);
-    text_field!("fhir.tls_client_key" => fhir.tls_client_key);
-    text_field!("fhir.token_endpoint" => fhir.token_endpoint);
-    text_field!("fhir.oauth_tls_ca_cert" => fhir.oauth_tls_ca_cert);
-    text_field!("fhir.client_id" => fhir.client_id);
-    text_field!("fhir.client_secret" => fhir.client_secret);
-    index_field!("fhir.mode", FHIR_MODES => fhir.mode);
-    d.fhir.enabled = b("fhir.enabled");
-    d.fhir.oauth_enabled = b("fhir.oauth_enabled");
-
-    text_field!("auth.secret_key" => auth.secret_key);
-    index_field!("auth.mode", AUTH_MODES => auth.mode);
-    d.auth.enabled = b("auth.enabled");
-    // Only on the form while authentication is on; a form without it (auth
-    // off) must not flip the stored value.
-    if form.contains_key("auth.enabled") {
-        d.auth.bind_identity = b("auth.bind_identity");
-    }
-
-    index_field!("log.level", LOG_LEVELS => log.level);
-    d.log.file = b("log.file");
-
-    d.atna.enforce = b("atna.enforce");
-    text_field!("atna.audit_source_id" => atna.audit_source_id);
-    text_field!("atna.enterprise_site_id" => atna.enterprise_site_id);
-    d.atna.repository = b("atna.repository");
-    text_field!("atna.repository_db" => atna.repository_db);
-    text_field!("atna.retain_days" => atna.retain_days);
-    text_field!("atna.listen_tls" => atna.listen_tls);
-    text_field!("atna.listen_udp" => atna.listen_udp);
-    text_field!("atna.allowed_networks" => atna.allowed_networks);
-    d.atna.sender = b("atna.sender");
-    text_field!("atna.host" => atna.host);
-    text_field!("atna.port" => atna.port);
-    index_field!("atna.transport", AUDIT_TRANSPORTS => atna.transport);
-    text_field!("atna.tls_ca_cert" => atna.tls_ca_cert);
-    text_field!("atna.tls_client_cert" => atna.tls_client_cert);
-    text_field!("atna.tls_client_key" => atna.tls_client_key);
-    text_field!("atna.spool_max_bytes" => atna.spool_max_bytes);
-
-    for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
-        d.performance.set_recorded(op.id, b(name));
-    }
-
-    apply_services(&mut d.scp.services, &SCP_SERVICE_FIELDS, &DimseService::ALL, DimseService::id, form);
-    apply_services(&mut d.frontend.services, &DICOMWEB_FRONTEND_SERVICE_FIELDS,
-        &DicomWebService::FRONTEND, DicomWebService::id, form);
-    apply_services(&mut d.dimse_client.services, &DIMSE_BACKEND_SERVICE_FIELDS,
-        &DimseService::ALL, DimseService::id, form);
-    apply_services(&mut d.dw_backend.services, &DICOMWEB_BACKEND_SERVICE_FIELDS,
-        &DicomWebService::BACKEND, DicomWebService::id, form);
-
-    apply_move_destinations(d, form);
-    apply_allowed_callers(d, form);
+    let f = Submitted(form);
+    apply_frontend_mode(d, &f);
+    apply_frontend_dimse(d, &f);
+    apply_frontend_dicomweb(d, &f);
+    apply_fhir(d, &f);
+    apply_frontend_auth(d, &f);
+    apply_frontend_tls(d, &f);
+    apply_backend_mode(d, &f);
+    apply_backend_dimse(d, &f);
+    apply_backend_dicomweb(d, &f);
+    apply_archive(d, &f);
+    apply_logging(d, &f);
+    apply_performance(d, &f);
+    apply_audit(d, &f);
+    apply_general(d, &f);
     apply_pipelines(d, form);
 }
+
+/// The submitted form, read the way every field of it is read.
+struct Submitted<'a>(&'a HashMap<String, String>);
+
+impl Submitted<'_> {
+    /// Overwrite `into` with the submitted text; a field the form does not
+    /// carry keeps its value.
+    fn text(&self, key: &str, into: &mut String) {
+        if let Some(v) = self.0.get(key) {
+            into.clone_from(v);
+        }
+    }
+
+    /// Overwrite `into` with the submitted index, unless it is missing, not a
+    /// number or past the end of `labels`.
+    fn index(&self, key: &str, labels: &[&str], into: &mut usize) {
+        if let Some(v) = self.0.get(key).and_then(|v| v.parse::<usize>().ok()) && v < labels.len() {
+            *into = v;
+        }
+    }
+
+    /// Unchecked checkboxes are not submitted at all, so a checkbox is read as
+    /// "present means ticked" rather than looked up for a value.
+    fn checked(&self, key: &str) -> bool {
+        self.0.contains_key(key)
+    }
+}
+
+fn frontend_mode(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.mode",
+        group: Group::Frontend,
+        title: "Mode",
+        reason: "",
+        when: &[],
+        note: "What this gateway accepts.",
+        fields: vec![
+            select("frontend.mode", "Mode", FRONTEND_MODES, d.frontend.mode,
+                "\"both\" requires the archive backend"),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_frontend_mode(d: &mut ConfigDraft, f: &Submitted) {
+    f.index("frontend.mode", FRONTEND_MODES, &mut d.frontend.mode);
+}
+
+fn frontend_dimse(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.dimse",
+        group: Group::Frontend,
+        title: "DIMSE Frontend",
+        reason: "Only when the Frontend Mode is “dimse” or “both”",
+        when: DIMSE_FRONTEND,
+        note: "",
+        fields: vec![
+            text("scp.ae_title", "AE title", &d.scp.ae_title, ""),
+            text("scp.host", "Host", &d.scp.host, "0.0.0.0 listens on every interface"),
+            number("scp.port", "Port", &d.scp.port, ""),
+            number("scp.max_pdu", "Max PDU length", &d.scp.max_pdu, "bytes"),
+            number("scp.max_assoc", "Max associations", &d.scp.max_assoc, ""),
+            number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
+                "blank shares the pool between peers; 0 disables the cap"),
+            number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+            list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
+                "one UID per line — private storage classes to accept besides the built-in set"),
+            boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
+                d.scp.accept_unknown_sop_classes,
+                "accept every proposed abstract syntax; unsupported services are refused per request"),
+            number("scp.cmove_associations", "C-MOVE associations", &d.scp.cmove_associations,
+                "parallel C-STORE associations per C-MOVE; a destination may override it"),
+        ],
+        subsection: Some(Subsection {
+            title: "Services",
+            note: "Unticked services are not accepted at association negotiation, and are \
+                   answered 0122H (SOP Class not supported) if requested anyway.",
+            fields: service_fields(&SCP_SERVICE_FIELDS, &DimseService::ALL,
+                DimseService::id, DimseService::label, &d.scp.services),
+        }),
+    }
+}
+
+fn apply_frontend_dimse(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("scp.ae_title", &mut d.scp.ae_title);
+    f.text("scp.host", &mut d.scp.host);
+    f.text("scp.port", &mut d.scp.port);
+    f.text("scp.max_pdu", &mut d.scp.max_pdu);
+    f.text("scp.max_assoc", &mut d.scp.max_assoc);
+    f.text("scp.max_assoc_per_peer", &mut d.scp.max_assoc_per_peer);
+    f.text("scp.idle_timeout_secs", &mut d.scp.idle_timeout_secs);
+    f.text("scp.extra_sop_classes", &mut d.scp.extra_sop_classes);
+    d.scp.accept_unknown_sop_classes = f.checked("scp.accept_unknown_sop_classes");
+    f.text("scp.cmove_associations", &mut d.scp.cmove_associations);
+    apply_services(&mut d.scp.services, &SCP_SERVICE_FIELDS, &DimseService::ALL, DimseService::id, f);
+    apply_move_destinations(d, f.0);
+}
+
+fn pipelines() -> Section {
+    Section {
+        key: PIPELINES_KEY,
+        group: Group::Frontend,
+        title: "Pipelines",
+        reason: "Only when the Frontend Mode is “dimse” or “both”",
+        when: DIMSE_FRONTEND,
+        note: "Extra AE titles whose instances run through a script on their way to the backend (alpha). Associations to any other AE title are not affected.",
+        fields: Vec::new(),
+        subsection: None,
+    }
+}
+
+fn frontend_dicomweb(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.dicomweb",
+        group: Group::Frontend,
+        title: "DICOMWeb Frontend",
+        reason: "Only when the Frontend Mode is “dicom_web” or “both”",
+        when: DICOMWEB_FRONTEND,
+        note: "",
+        fields: vec![
+            text("frontend.bind_addr", "Bind address", &d.frontend.bind_addr, ""),
+            text("frontend.path", "Mount path", &d.frontend.path, ""),
+            number("frontend.max_concurrent_requests", "Max concurrent requests",
+                &d.frontend.max_concurrent_requests, "0 disables the cap"),
+            number("frontend.max_concurrent_requests_per_client", "Max per client",
+                &d.frontend.max_concurrent_requests_per_client,
+                "blank shares the cap between clients; 0 disables it"),
+            text("frontend.public_url", "Public URL", &d.frontend.public_url,
+                "the URL clients reach this service at, mount path included — needed behind a \
+                 reverse proxy for WADO-RS metadata; blank uses the request's Host"),
+            list("frontend.cors_allowed_origins", "CORS origins", &d.frontend.cors_allowed_origins,
+                "one origin per line, e.g. http://localhost:3000 for a browser viewer; blank sends no CORS headers"),
+            select("frontend.encoding", "Encoding", FRONTEND_ENCODINGS, d.frontend.encoding,
+                "what the frontend serves and accepts: binary is Part-10 (WADO-RS instances, STOW-RS of \
+                 application/dicom); json is DICOM JSON (metadata, bulk data, frames, JSON STOW-RS). \
+                 QIDO-RS is JSON either way"),
+        ],
+        subsection: Some(Subsection {
+            title: "Services",
+            note: "Unticked services have no routes: they answer 404, or 405 where another \
+                   method shares the path, and are left out of OPTIONS and the capabilities document.",
+            fields: service_fields(&DICOMWEB_FRONTEND_SERVICE_FIELDS,
+                &DicomWebService::FRONTEND, DicomWebService::id, DicomWebService::label,
+                &d.frontend.services),
+        }),
+    }
+}
+
+fn apply_frontend_dicomweb(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("frontend.bind_addr", &mut d.frontend.bind_addr);
+    f.text("frontend.path", &mut d.frontend.path);
+    f.text("frontend.max_concurrent_requests", &mut d.frontend.max_concurrent_requests);
+    f.text("frontend.max_concurrent_requests_per_client", &mut d.frontend.max_concurrent_requests_per_client);
+    f.text("frontend.public_url", &mut d.frontend.public_url);
+    f.text("frontend.cors_allowed_origins", &mut d.frontend.cors_allowed_origins);
+    f.index("frontend.encoding", FRONTEND_ENCODINGS, &mut d.frontend.encoding);
+    apply_services(&mut d.frontend.services, &DICOMWEB_FRONTEND_SERVICE_FIELDS,
+        &DicomWebService::FRONTEND, DicomWebService::id, f);
+}
+
+fn fhir(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.fhir",
+        group: Group::Frontend,
+        title: "FHIR",
+        reason: "Only when the Backend Mode is “archive”",
+        when: ARCHIVE_BACKEND,
+        note: "Requires the Archive Backend.",
+        fields: vec![
+            boolean("fhir.enabled", "Enabled", d.fhir.enabled, ""),
+            select("fhir.mode", "Mode", FHIR_MODES, d.fhir.mode, "").when(FHIR_ON),
+            text("fhir.path", "Mount path", &d.fhir.path, "").when(FHIR_LOCAL),
+            text("fhir.dicomweb_host", "DICOMWeb host", &d.fhir.dicomweb_host,
+                "host embedded in ImagingStudy.endpoint").when(FHIR_LOCAL),
+            text("fhir.endpoint", "Remote endpoint", &d.fhir.endpoint, "").when(FHIR_REMOTE),
+            path("fhir.tls_ca_cert", "CA certificate", &d.fhir.tls_ca_cert, "").when(FHIR_REMOTE),
+            path("fhir.tls_client_cert", "Client certificate", &d.fhir.tls_client_cert, "").when(FHIR_REMOTE),
+            path("fhir.tls_client_key", "Client key", &d.fhir.tls_client_key, "").when(FHIR_REMOTE),
+            boolean("fhir.oauth_enabled", "OAuth 2.0", d.fhir.oauth_enabled, "").when(FHIR_REMOTE),
+            text("fhir.token_endpoint", "Token endpoint", &d.fhir.token_endpoint, "").when(FHIR_OAUTH),
+            path("fhir.oauth_tls_ca_cert", "OAuth CA certificate", &d.fhir.oauth_tls_ca_cert, "").when(FHIR_OAUTH),
+            text("fhir.client_id", "Client ID", &d.fhir.client_id, "").when(FHIR_OAUTH),
+            secret("fhir.client_secret", "Client secret", &d.fhir.client_secret, "").when(FHIR_OAUTH),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_fhir(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("fhir.path", &mut d.fhir.path);
+    f.text("fhir.dicomweb_host", &mut d.fhir.dicomweb_host);
+    f.text("fhir.endpoint", &mut d.fhir.endpoint);
+    f.text("fhir.tls_ca_cert", &mut d.fhir.tls_ca_cert);
+    f.text("fhir.tls_client_cert", &mut d.fhir.tls_client_cert);
+    f.text("fhir.tls_client_key", &mut d.fhir.tls_client_key);
+    f.text("fhir.token_endpoint", &mut d.fhir.token_endpoint);
+    f.text("fhir.oauth_tls_ca_cert", &mut d.fhir.oauth_tls_ca_cert);
+    f.text("fhir.client_id", &mut d.fhir.client_id);
+    f.text("fhir.client_secret", &mut d.fhir.client_secret);
+    f.index("fhir.mode", FHIR_MODES, &mut d.fhir.mode);
+    d.fhir.enabled = f.checked("fhir.enabled");
+    d.fhir.oauth_enabled = f.checked("fhir.oauth_enabled");
+}
+
+fn frontend_auth(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.auth",
+        group: Group::Frontend,
+        title: "Authentication",
+        reason: "",
+        when: &[],
+        note: "JWT clients for the DICOMWeb Frontend — not the accounts that sign in here.",
+        fields: vec![
+            boolean("auth.enabled", "Enabled", d.auth.enabled, ""),
+            select("auth.mode", "Mode", AUTH_MODES, d.auth.mode, "").when(AUTH_ON),
+            secret("auth.secret_key", "Signing key", &d.auth.secret_key,
+                "32 bytes of hex; generated on save when blank").when(AUTH_ON),
+            boolean("auth.bind_identity", "Bind tokens to their client", d.auth.bind_identity,
+                "a DIMSE caller's AE title, and a client certificate's common name, must equal the AE title the token was issued for").when(AUTH_ON),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_frontend_auth(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("auth.secret_key", &mut d.auth.secret_key);
+    f.index("auth.mode", AUTH_MODES, &mut d.auth.mode);
+    d.auth.enabled = f.checked("auth.enabled");
+    // Only on the form while authentication is on; a form without it (auth
+    // off) must not flip the stored value.
+    if f.checked("auth.enabled") {
+        d.auth.bind_identity = f.checked("auth.bind_identity");
+    }
+}
+
+fn frontend_tls(d: &ConfigDraft) -> Section {
+    Section {
+        key: "frontend.tls",
+        group: Group::Frontend,
+        title: "TLS",
+        reason: "",
+        when: &[],
+        note: "Shared by both listeners.",
+        fields: vec![
+            path("frontend.tls_cert", "Certificate", &d.frontend.tls_cert, ""),
+            path("frontend.tls_key", "Private key", &d.frontend.tls_key, ""),
+            select("frontend.tls_version_mode", "Protocol versions",
+                FRONTEND_TLS_VERSION_MODE_LABELS, d.frontend.tls_version_mode, ""),
+            boolean("frontend.tls_dimse_enabled", "TLS for DIMSE", d.frontend.tls_dimse_enabled, ""),
+            boolean("frontend.tls_dicomweb_enabled", "TLS for DICOMWeb", d.frontend.tls_dicomweb_enabled, ""),
+            path("frontend.tls_client_ca", "Client CA bundle", &d.frontend.tls_client_ca,
+                "required when either client-certificate mode is not \"off\""),
+            path("frontend.tls_crl", "Revocation list (CRL)", &d.frontend.tls_crl,
+                "written by the Clients page; a client certificate listed here is refused"),
+            select("frontend.tls_client_auth_dimse", "Client certs (DIMSE)",
+                FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dimse, ""),
+            select("frontend.tls_client_auth_dicomweb", "Client certs (DICOMWeb)",
+                FRONTEND_CLIENT_AUTH_MODES, d.frontend.tls_client_auth_dicomweb, ""),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_frontend_tls(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("frontend.tls_cert", &mut d.frontend.tls_cert);
+    f.text("frontend.tls_key", &mut d.frontend.tls_key);
+    f.text("frontend.tls_client_ca", &mut d.frontend.tls_client_ca);
+    f.text("frontend.tls_crl", &mut d.frontend.tls_crl);
+    f.index("frontend.tls_version_mode", FRONTEND_TLS_VERSION_MODE_LABELS, &mut d.frontend.tls_version_mode);
+    f.index("frontend.tls_client_auth_dimse", FRONTEND_CLIENT_AUTH_MODES, &mut d.frontend.tls_client_auth_dimse);
+    f.index("frontend.tls_client_auth_dicomweb", FRONTEND_CLIENT_AUTH_MODES, &mut d.frontend.tls_client_auth_dicomweb);
+    d.frontend.tls_dimse_enabled = f.checked("frontend.tls_dimse_enabled");
+    d.frontend.tls_dicomweb_enabled = f.checked("frontend.tls_dicomweb_enabled");
+}
+
+fn backend_mode(d: &ConfigDraft) -> Section {
+    Section {
+        key: "backend.mode",
+        group: Group::Backend,
+        title: "Mode",
+        reason: "",
+        when: &[],
+        note: "Where this gateway sends what it accepts.",
+        fields: vec![
+            select("backend.mode", "Mode", BACKEND_MODES, d.backend.mode, ""),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_backend_mode(d: &mut ConfigDraft, f: &Submitted) {
+    f.index("backend.mode", BACKEND_MODES, &mut d.backend.mode);
+}
+
+fn backend_dimse(d: &ConfigDraft) -> Section {
+    Section {
+        key: "backend.dimse",
+        group: Group::Backend,
+        title: "DIMSE Backend",
+        reason: "Only when the Backend Mode is “dimse”",
+        when: DIMSE_BACKEND,
+        note: "Used when the Backend Mode is \"dimse\".",
+        fields: vec![
+            text("dimse_client.host", "Host", &d.dimse_client.host, ""),
+            number("dimse_client.port", "Port", &d.dimse_client.port, ""),
+            text("dimse_client.calling_aet", "Calling AE title", &d.dimse_client.calling_aet, ""),
+            text("dimse_client.called_aet", "Called AE title", &d.dimse_client.called_aet, ""),
+            number("dimse_client.max_connections", "Max connections", &d.dimse_client.max_connections, ""),
+            number("dimse_client.acquire_timeout_secs", "Acquire timeout",
+                &d.dimse_client.acquire_timeout_secs, "seconds"),
+            number("dimse_client.max_pdu", "Max PDU length", &d.dimse_client.max_pdu, "bytes"),
+            number("dimse_client.parallel_retrieve_threshold", "Parallel retrieve from",
+                &d.dimse_client.parallel_retrieve_threshold, "instances (0 = never)"),
+            number("dimse_client.retrieve_associations", "Retrieve associations",
+                &d.dimse_client.retrieve_associations, ""),
+            number("dimse_client.idle_association_secs", "Keep idle associations",
+                &d.dimse_client.idle_association_secs, "seconds, C-FIND/C-ECHO (0 = never)"),
+            select("dimse_client.retrieve_method", "Retrieve method", RETRIEVE_METHODS,
+                d.dimse_client.retrieve_method, ""),
+            text("dimse_client.move_aet", "C-MOVE destination AE", &d.dimse_client.move_aet, "")
+                .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+            number("dimse_client.move_port", "C-MOVE listen port", &d.dimse_client.move_port, "")
+                .when(&[Clause::SelectIn("backend.mode", &[2]), Clause::SelectIn("dimse_client.retrieve_method", &[1])]),
+            list("dimse_client.extra_sop_classes", "Extra SOP classes", &d.dimse_client.extra_sop_classes,
+                "one UID per line — private storage classes to propose besides the built-in set"),
+        ].into_iter().chain(retrieve_cache_fields(
+            ["dimse_client.retrieve_cache", "dimse_client.retrieve_cache_max_bytes",
+             "dimse_client.retrieve_cache_idle_secs", "dimse_client.retrieve_cache_max_age_secs"],
+            &d.dimse_client.cache, DIMSE_BACKEND, DIMSE_BACKEND_CACHE,
+        )).chain([
+            secret("dimse_client.auth_token", "Bearer token", &d.dimse_client.auth_token,
+                "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
+                 ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
+            boolean("dimse_client.use_tls", "Use TLS", d.dimse_client.use_tls, ""),
+            text("dimse_client.tls_server_name", "Server name", &d.dimse_client.tls_server_name, "").when(DIMSE_BACKEND_TLS),
+            path("dimse_client.tls_ca_cert", "CA certificate", &d.dimse_client.tls_ca_cert, "").when(DIMSE_BACKEND_TLS),
+            path("dimse_client.tls_client_cert", "Client certificate", &d.dimse_client.tls_client_cert, "").when(DIMSE_BACKEND_TLS),
+            path("dimse_client.tls_client_key", "Client key", &d.dimse_client.tls_client_key, "").when(DIMSE_BACKEND_TLS),
+        ]).collect(),
+        subsection: Some(Subsection {
+            title: "Services",
+            note: "The gateway never asks the PACS for an unticked service; an operation \
+                   that needs one fails.",
+            fields: service_fields(&DIMSE_BACKEND_SERVICE_FIELDS, &DimseService::ALL,
+                DimseService::id, DimseService::label, &d.dimse_client.services),
+        }),
+    }
+}
+
+fn apply_backend_dimse(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("dimse_client.host", &mut d.dimse_client.host);
+    f.text("dimse_client.port", &mut d.dimse_client.port);
+    f.text("dimse_client.calling_aet", &mut d.dimse_client.calling_aet);
+    f.text("dimse_client.called_aet", &mut d.dimse_client.called_aet);
+    f.text("dimse_client.max_connections", &mut d.dimse_client.max_connections);
+    f.text("dimse_client.acquire_timeout_secs", &mut d.dimse_client.acquire_timeout_secs);
+    f.text("dimse_client.max_pdu", &mut d.dimse_client.max_pdu);
+    f.text("dimse_client.parallel_retrieve_threshold", &mut d.dimse_client.parallel_retrieve_threshold);
+    f.text("dimse_client.retrieve_associations", &mut d.dimse_client.retrieve_associations);
+    f.text("dimse_client.idle_association_secs", &mut d.dimse_client.idle_association_secs);
+    f.text("dimse_client.move_aet", &mut d.dimse_client.move_aet);
+    f.text("dimse_client.move_port", &mut d.dimse_client.move_port);
+    f.text("dimse_client.auth_token", &mut d.dimse_client.auth_token);
+    f.text("dimse_client.extra_sop_classes", &mut d.dimse_client.extra_sop_classes);
+    d.dimse_client.cache.retrieve_cache = f.checked("dimse_client.retrieve_cache");
+    f.text("dimse_client.retrieve_cache_max_bytes", &mut d.dimse_client.cache.retrieve_cache_max_bytes);
+    f.text("dimse_client.retrieve_cache_idle_secs", &mut d.dimse_client.cache.retrieve_cache_idle_secs);
+    f.text("dimse_client.retrieve_cache_max_age_secs", &mut d.dimse_client.cache.retrieve_cache_max_age_secs);
+    f.text("dimse_client.tls_server_name", &mut d.dimse_client.tls_server_name);
+    f.text("dimse_client.tls_ca_cert", &mut d.dimse_client.tls_ca_cert);
+    f.text("dimse_client.tls_client_cert", &mut d.dimse_client.tls_client_cert);
+    f.text("dimse_client.tls_client_key", &mut d.dimse_client.tls_client_key);
+    f.index("dimse_client.retrieve_method", RETRIEVE_METHODS, &mut d.dimse_client.retrieve_method);
+    d.dimse_client.use_tls = f.checked("dimse_client.use_tls");
+    apply_services(&mut d.dimse_client.services, &DIMSE_BACKEND_SERVICE_FIELDS,
+        &DimseService::ALL, DimseService::id, f);
+}
+
+fn backend_dicomweb(d: &ConfigDraft) -> Section {
+    Section {
+        key: "backend.dicomweb",
+        group: Group::Backend,
+        title: "DICOMWeb Backend",
+        reason: "Only when the Backend Mode is “dicom_web”",
+        when: DICOMWEB_BACKEND,
+        note: "Used when the Backend Mode is \"dicom_web\".",
+        fields: vec![
+            text("dw_backend.endpoint", "Endpoint", &d.dw_backend.endpoint, ""),
+            text("dw_backend.path", "Path", &d.dw_backend.path, ""),
+            secret("dw_backend.auth_token", "Bearer token", &d.dw_backend.auth_token,
+                "presented when a client cannot authenticate itself; can be replaced at runtime via the admin API \
+                 ([admin] allow_token_api) — a runtime token is not shown here and is lost on restart"),
+            boolean("dw_backend.use_tls", "Use TLS", d.dw_backend.use_tls, ""),
+            text("dw_backend.tls_server_name", "Server name", &d.dw_backend.tls_server_name, "").when(DICOMWEB_BACKEND_TLS),
+            path("dw_backend.tls_ca_cert", "CA certificate", &d.dw_backend.tls_ca_cert, "").when(DICOMWEB_BACKEND_TLS),
+            path("dw_backend.tls_client_cert", "Client certificate", &d.dw_backend.tls_client_cert, "").when(DICOMWEB_BACKEND_TLS),
+            path("dw_backend.tls_client_key", "Client key", &d.dw_backend.tls_client_key, "").when(DICOMWEB_BACKEND_TLS),
+            number("dw_backend.parallel_retrieve_threshold", "Parallel retrieve threshold",
+                &d.dw_backend.parallel_retrieve_threshold, "blank disables parallel retrieval"),
+            number("dw_backend.max_parallel_connections", "Max parallel connections",
+                &d.dw_backend.max_parallel_connections, ""),
+            select("dw_backend.encoding", "Encoding", BACKEND_ENCODINGS, d.dw_backend.encoding,
+                "binary exchanges Part-10 as it is; json retrieves via metadata and bulk data and \
+                 stores via JSON STOW-RS, converting each instance — not byte-identical \
+                 (DS formatting, character set)"),
+            number("dw_backend.acquire_timeout_secs", "Acquire timeout",
+                &d.dw_backend.acquire_timeout_secs, "seconds"),
+        ].into_iter().chain(retrieve_cache_fields(
+            ["dw_backend.retrieve_cache", "dw_backend.retrieve_cache_max_bytes",
+             "dw_backend.retrieve_cache_idle_secs", "dw_backend.retrieve_cache_max_age_secs"],
+            &d.dw_backend.cache, DICOMWEB_BACKEND_BINARY_JSON, DICOMWEB_BACKEND_CACHE,
+        )).collect(),
+        subsection: Some(Subsection {
+            title: "Services",
+            note: "The gateway never asks the server for an unticked service; an operation \
+                   that needs one fails.",
+            fields: service_fields(&DICOMWEB_BACKEND_SERVICE_FIELDS,
+                &DicomWebService::BACKEND, DicomWebService::id, DicomWebService::label,
+                &d.dw_backend.services),
+        }),
+    }
+}
+
+fn apply_backend_dicomweb(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("dw_backend.endpoint", &mut d.dw_backend.endpoint);
+    f.text("dw_backend.path", &mut d.dw_backend.path);
+    f.text("dw_backend.auth_token", &mut d.dw_backend.auth_token);
+    f.text("dw_backend.tls_server_name", &mut d.dw_backend.tls_server_name);
+    f.text("dw_backend.tls_ca_cert", &mut d.dw_backend.tls_ca_cert);
+    f.text("dw_backend.tls_client_cert", &mut d.dw_backend.tls_client_cert);
+    f.text("dw_backend.tls_client_key", &mut d.dw_backend.tls_client_key);
+    f.text("dw_backend.parallel_retrieve_threshold", &mut d.dw_backend.parallel_retrieve_threshold);
+    f.text("dw_backend.max_parallel_connections", &mut d.dw_backend.max_parallel_connections);
+    f.text("dw_backend.acquire_timeout_secs", &mut d.dw_backend.acquire_timeout_secs);
+    d.dw_backend.use_tls = f.checked("dw_backend.use_tls");
+    f.index("dw_backend.encoding", BACKEND_ENCODINGS, &mut d.dw_backend.encoding);
+    d.dw_backend.cache.retrieve_cache = f.checked("dw_backend.retrieve_cache");
+    f.text("dw_backend.retrieve_cache_max_bytes", &mut d.dw_backend.cache.retrieve_cache_max_bytes);
+    f.text("dw_backend.retrieve_cache_idle_secs", &mut d.dw_backend.cache.retrieve_cache_idle_secs);
+    f.text("dw_backend.retrieve_cache_max_age_secs", &mut d.dw_backend.cache.retrieve_cache_max_age_secs);
+    apply_services(&mut d.dw_backend.services, &DICOMWEB_BACKEND_SERVICE_FIELDS,
+        &DicomWebService::BACKEND, DicomWebService::id, f);
+}
+
+fn archive(d: &ConfigDraft) -> Section {
+    Section {
+        key: "backend.archive",
+        group: Group::Backend,
+        title: "Archive",
+        reason: "Only when the Backend Mode is “archive”",
+        when: ARCHIVE_BACKEND,
+        note: "Used when the Backend Mode is \"archive\".",
+        fields: vec![
+            path("archive.dir", "Directory", &d.archive.dir, ""),
+            boolean("archive.accept_any_aet", "Accept any AE title", d.archive.accept_any_aet,
+                "off admits only the allowed callers below"),
+            boolean("archive.allow_delete", "Allow delete", d.archive.allow_delete, ""),
+            boolean("archive.allow_patient_edit", "Allow patient editing", d.archive.allow_patient_edit,
+                "correct, merge and move patients on the Patients page"),
+            boolean("archive.changes", "Change feed", d.archive.changes, ""),
+            number("archive.changes_retain", "Change entries kept", &d.archive.changes_retain,
+                "0 keeps them all"),
+        ],
+        subsection: Some(Subsection {
+            title: "Archive browser",
+            note: "A page on its own port that searches the archive by patient name or ID, \
+                   shows patient → study → series → instance, and can send, delete and \
+                   show the content of what it finds; deleting follows Allow delete \
+                   above. There is no login: anyone who can reach its address can read \
+                   and delete every study, so keep it on loopback.",
+            fields: vec![
+                boolean("archive.browser", "Serve the browser", d.archive.browser, ""),
+                text("archive.browser_bind_addr", "Address", &d.archive.browser_bind_addr,
+                    "address:port").when(ARCHIVE_BROWSER),
+            ],
+        }),
+    }
+}
+
+fn apply_archive(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("archive.dir", &mut d.archive.dir);
+    f.text("archive.changes_retain", &mut d.archive.changes_retain);
+    d.archive.accept_any_aet = f.checked("archive.accept_any_aet");
+    d.archive.allow_delete = f.checked("archive.allow_delete");
+    d.archive.allow_patient_edit = f.checked("archive.allow_patient_edit");
+    d.archive.changes = f.checked("archive.changes");
+    d.archive.browser = f.checked("archive.browser");
+    f.text("archive.browser_bind_addr", &mut d.archive.browser_bind_addr);
+    apply_allowed_callers(d, f.0);
+}
+
+fn logging(d: &ConfigDraft) -> Section {
+    Section {
+        key: "logging",
+        group: Group::Logging,
+        title: "Logging",
+        reason: "",
+        when: &[],
+        note: "",
+        fields: vec![
+            select("log.level", "Level", LOG_LEVELS, d.log.level, ""),
+            boolean("log.file", "Write log files", d.log.file, ""),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_logging(d: &mut ConfigDraft, f: &Submitted) {
+    f.index("log.level", LOG_LEVELS, &mut d.log.level);
+    d.log.file = f.checked("log.file");
+}
+
+fn performance(d: &ConfigDraft) -> Section {
+    Section {
+        key: "logging.performance",
+        group: Group::Logging,
+        title: "Performance",
+        reason: "",
+        when: &[],
+        note: "Operations the Performance tab records. The change feed is off by default: \
+               clients poll it continuously. The tab itself can switch a kind on or off \
+               until the next restart.",
+        fields: PERF_FIELDS
+            .iter()
+            .zip(PERF_OPERATIONS)
+            .map(|(name, op)| boolean(name, op.label, d.performance.is_recorded(op.id), ""))
+            .collect(),
+        subsection: None,
+    }
+}
+
+fn apply_performance(d: &mut ConfigDraft, f: &Submitted) {
+    for (name, op) in PERF_FIELDS.iter().zip(PERF_OPERATIONS) {
+        d.performance.set_recorded(op.id, f.checked(name));
+    }
+}
+
+fn audit(d: &ConfigDraft) -> Section {
+    Section {
+        key: "logging.audit",
+        group: Group::Logging,
+        title: "Audit trail",
+        reason: "",
+        when: &[],
+        note: "IHE ATNA audit records of every operation on patient data and every security \
+               event. Saving this page is itself recorded, including switching the audit \
+               trail off. Records are read on the Audit page; with mutual TLS required, \
+               only by accounts with audit_reader = true in the configuration file.",
+        fields: vec![
+            boolean("atna.enforce", "Require mutual TLS (ITI-19)", d.atna.enforce,
+                "refuse to save or start unless every connection carrying patient data is TLS \
+                 with client certificates; the save names each one that is not. Also limits \
+                 the Audit page to audit_reader accounts"),
+            text("atna.audit_source_id", "Audit source ID", &d.atna.audit_source_id,
+                "names this gateway in every record; blank uses the Name, else the host name"),
+            text("atna.enterprise_site_id", "Site", &d.atna.enterprise_site_id, "e.g. the hospital's name"),
+            boolean("atna.repository", "Keep an audit repository", d.atna.repository,
+                "store the records in this gateway, searchable on the Audit page"),
+            path("atna.repository_db", "Database", &d.atna.repository_db,
+                "blank: audit/<instance>.db next to the configuration").when(AUDIT_REPOSITORY),
+            number("atna.retain_days", "Keep records for", &d.atna.retain_days,
+                "days; 0 keeps them all").when(AUDIT_REPOSITORY),
+            text("atna.listen_tls", "Receive over TLS", &d.atna.listen_tls,
+                "address:port, e.g. 0.0.0.0:6514; other systems send their records here (ITI-20). \
+                 Uses the frontend certificate and requires a client certificate from the \
+                 frontend's client CA. Blank: do not receive").when(AUDIT_REPOSITORY),
+            text("atna.listen_udp", "Receive over UDP", &d.atna.listen_udp,
+                "address:port, e.g. 0.0.0.0:514; neither encrypted nor authenticated, refused \
+                 with mutual TLS required. Blank: do not receive").when(AUDIT_REPOSITORY),
+            text("atna.allowed_networks", "Accept senders from", &d.atna.allowed_networks,
+                "networks, comma separated, e.g. 10.20.0.0/16, 192.0.2.7; blank accepts every \
+                 sender").when(AUDIT_REPOSITORY),
+        ],
+        subsection: Some(Subsection {
+            title: "Send to an Audit Record Repository",
+            note: "Every record is also sent as syslog (ITI-20). Records wait in a spool \
+                   on disk while the repository cannot be reached and are sent once it can.",
+            fields: vec![
+                boolean("atna.sender", "Send records", d.atna.sender, ""),
+                text("atna.host", "Host", &d.atna.host, "").when(AUDIT_SENDER),
+                number("atna.port", "Port", &d.atna.port, "blank: 6514 for TLS, 514 for UDP").when(AUDIT_SENDER),
+                select("atna.transport", "Transport", AUDIT_TRANSPORTS, d.atna.transport,
+                    "tls is RFC 5425; udp (RFC 5426) is neither encrypted nor authenticated").when(AUDIT_SENDER),
+                path("atna.tls_ca_cert", "CA certificate", &d.atna.tls_ca_cert,
+                    "the repository's CA or certificate; blank trusts the system store").when(AUDIT_SENDER_TLS),
+                path("atna.tls_client_cert", "Client certificate", &d.atna.tls_client_cert,
+                    "blank presents the frontend's TLS certificate").when(AUDIT_SENDER_TLS),
+                path("atna.tls_client_key", "Client key", &d.atna.tls_client_key, "").when(AUDIT_SENDER_TLS),
+                number("atna.spool_max_bytes", "Spool size", &d.atna.spool_max_bytes,
+                    "bytes; beyond it new records are not sent, and that is itself recorded").when(AUDIT_SENDER),
+            ],
+        }),
+    }
+}
+
+fn apply_audit(d: &mut ConfigDraft, f: &Submitted) {
+    d.atna.enforce = f.checked("atna.enforce");
+    f.text("atna.audit_source_id", &mut d.atna.audit_source_id);
+    f.text("atna.enterprise_site_id", &mut d.atna.enterprise_site_id);
+    d.atna.repository = f.checked("atna.repository");
+    f.text("atna.repository_db", &mut d.atna.repository_db);
+    f.text("atna.retain_days", &mut d.atna.retain_days);
+    f.text("atna.listen_tls", &mut d.atna.listen_tls);
+    f.text("atna.listen_udp", &mut d.atna.listen_udp);
+    f.text("atna.allowed_networks", &mut d.atna.allowed_networks);
+    d.atna.sender = f.checked("atna.sender");
+    f.text("atna.host", &mut d.atna.host);
+    f.text("atna.port", &mut d.atna.port);
+    f.index("atna.transport", AUDIT_TRANSPORTS, &mut d.atna.transport);
+    f.text("atna.tls_ca_cert", &mut d.atna.tls_ca_cert);
+    f.text("atna.tls_client_cert", &mut d.atna.tls_client_cert);
+    f.text("atna.tls_client_key", &mut d.atna.tls_client_key);
+    f.text("atna.spool_max_bytes", &mut d.atna.spool_max_bytes);
+}
+
+fn general(d: &ConfigDraft) -> Section {
+    Section {
+        key: "general",
+        group: Group::General,
+        title: "General",
+        reason: "",
+        when: &[],
+        note: "",
+        fields: vec![
+            text("name", "Name", &d.name,
+                "Shown on this instance's web pages next to the configuration file name"),
+            boolean("render.enabled", "Render images", d.render.enabled,
+                "decode pixel data to JPEG/PNG for viewing (archive browser, WADO-RS /rendered); off saves CPU and memory"),
+        ],
+        subsection: None,
+    }
+}
+
+fn apply_general(d: &mut ConfigDraft, f: &Submitted) {
+    f.text("name", &mut d.name);
+    d.render.enabled = f.checked("render.enabled");
+}
+
 
 /// Key of the Pipelines sub-tab, which the page renders the pipeline cards in.
 pub const PIPELINES_KEY: &str = "frontend.pipelines";

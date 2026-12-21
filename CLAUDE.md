@@ -137,8 +137,8 @@ Web UI
   outside are handled, never a panic.
 - **A new config key** touches its section in `config/` (with a default that keeps old
   files valid), `config/validate.rs`, `config/paths.rs` if it is a path,
-  `config_edit/draft/` (`read.rs` and `write.rs`), `admin/form.rs` (`sections` and
-  `apply`) and `doc/manual/03_configuration_reference.md`.
+  `config_edit/draft/` (`read.rs` and `write.rs`), `admin/form.rs` (the sub-tab's
+  section function and its `apply_…`) and `doc/manual/03_configuration_reference.md`.
   A key missing from one direction is silently lost on save. `[observe]` and `[admin]`
   are deliberately not editable from the browser.
 - Non-standard extensions are off by default, archive-only and named as non-standard.
