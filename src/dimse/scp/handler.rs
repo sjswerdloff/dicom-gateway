@@ -159,6 +159,13 @@ pub async fn handle_connection(
     // visible here. Q/R models and DIMSE commands the gateway does not
     // implement are refused in the receive loop instead.
     opts = opts.promiscuous(config.frontend.scp.accept_unknown_sop_classes);
+    // dicom-ul's establish() sets the socket's read timeout to this option,
+    // replacing the idle timeout run.rs set on the socket. Without it an
+    // established association that goes silent is never reclaimed, and a
+    // shutdown waiting on it waits forever (#23 review).
+    if let Some(idle) = config.frontend.scp.idle_timeout() {
+        opts = opts.read_timeout(idle);
+    }
 
     let audit = guard.gateway_state().audit().cloned();
     if let Some(tls) = tls_config {
@@ -931,7 +938,7 @@ pub fn reject_connection(mut socket: TcpStream, mut assoc_meter: AssocMeter) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{reject_connection, Admission};
     use crate::perf::AssocMeter;
     use std::net::TcpListener;
@@ -971,7 +978,7 @@ mod tests {
 
     const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 
-    fn test_backend(
+    pub(in crate::dimse::scp) fn test_backend(
         echo_ok: bool,
         find_result: Vec<InMemDicomObject>,
         find_fail: bool,
@@ -995,7 +1002,7 @@ mod tests {
         toml::from_str("").expect("empty TOML → default Config")
     }
 
-    fn test_gateway() -> Arc<GatewayState> {
+    pub(in crate::dimse::scp) fn test_gateway() -> Arc<GatewayState> {
         GatewayState::new(GatewayConfig {
             config_name: "test".to_string(),
             dimse_scp: None,
@@ -1015,7 +1022,7 @@ mod tests {
         })
     }
 
-    pub(super) fn scu_cfg(port: u16) -> DimseClientConfig {
+    pub(in crate::dimse::scp) fn scu_cfg(port: u16) -> DimseClientConfig {
         DimseClientConfig {
             host: "127.0.0.1".to_string(),
             port,

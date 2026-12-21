@@ -200,6 +200,9 @@ fn main() -> Result<()> {
             info!(version = env!("CARGO_PKG_VERSION"), "Starting DICOM Gateway");
 
             let restart_requested = Arc::new(AtomicBool::new(false));
+            // Set by a stop signal. It wins over a restart a watcher asked for,
+            // including one already draining (see `restart_wanted`).
+            let stop_requested = Arc::new(AtomicBool::new(false));
 
             // Before the listeners and the admin UI read their certificates,
             // so a file replaced while they start is seen as a change.
@@ -245,23 +248,34 @@ fn main() -> Result<()> {
                 let restart_requested_for_watcher = Arc::clone(&restart_requested);
 
                 let stop_tx_signal = Arc::clone(&stop_tx);
+                let stop_requested_signal = Arc::clone(&stop_requested);
                 tokio::spawn(async move {
                     #[cfg(unix)]
-                    {
+                    let mut sigterm = {
                         use tokio::signal::unix::{signal, SignalKind};
-                        let mut sigterm = signal(SignalKind::terminate())
-                            .expect("Failed to register SIGTERM handler");
+                        signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler")
+                    };
+                    // Shutdown waits for open DIMSE associations, which can take
+                    // as long as a transfer does. A second signal is the way out.
+                    for signals_seen in 1u32.. {
+                        #[cfg(unix)]
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => {}
                             _ = sigterm.recv() => {}
                         }
+                        #[cfg(windows)]
+                        tokio::signal::ctrl_c()
+                            .await
+                            .expect("Failed to register Ctrl-C handler");
+                        if signals_seen == 1 {
+                            info!("Shutdown signal received; open associations finish first (signal again to stop now)");
+                            stop_requested_signal.store(true, Ordering::SeqCst);
+                            stop_tx_signal.send(true).ok();
+                        } else {
+                            warn!("Second shutdown signal; stopping without waiting for open associations");
+                            std::process::exit(130);
+                        }
                     }
-                    #[cfg(windows)]
-                    tokio::signal::ctrl_c()
-                        .await
-                        .expect("Failed to register Ctrl-C handler");
-                    info!("Shutdown signal received");
-                    stop_tx_signal.send(true).ok();
                 });
 
                 spawn_config_watcher(
@@ -311,7 +325,7 @@ fn main() -> Result<()> {
                 telemetry.stop(telemetry::STOP_LIMIT);
             }
 
-            if restart_requested.load(Ordering::SeqCst) {
+            if restart_wanted(&restart_requested, &stop_requested) {
                 info!("Restarting after graceful shutdown");
                 restart_process();
             }
@@ -581,6 +595,13 @@ async fn serve_frontends(
 }
 
 // ── Config file watcher ───────────────────────────────────────────────────────
+
+/// Whether a shutdown should end in a restart: a watcher asked for one and no
+/// stop was asked for. A stop that arrives while a restart is draining, or in
+/// the watcher's pause before it signals, ends the process instead.
+pub(crate) fn restart_wanted(restart_requested: &AtomicBool, stop_requested: &AtomicBool) -> bool {
+    restart_requested.load(Ordering::SeqCst) && !stop_requested.load(Ordering::SeqCst)
+}
 
 pub(crate) fn spawn_config_watcher(
     path: PathBuf,
@@ -1066,4 +1087,22 @@ pub(crate) fn init_logging(
     tracing_subscriber::registry().with(layers).init();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use super::restart_wanted;
+    use std::sync::atomic::AtomicBool;
+
+    /// A stop wins over a restart, whichever came first (#23 review).
+    #[test]
+    fn a_restart_happens_only_when_asked_for_and_no_stop_was() {
+        for (restart, stop, expected) in [(false, false, false), (true, false, true), (false, true, false), (true, true, false)] {
+            assert_eq!(
+                restart_wanted(&AtomicBool::new(restart), &AtomicBool::new(stop)),
+                expected,
+                "restart={restart} stop={stop}"
+            );
+        }
+    }
 }
