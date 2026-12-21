@@ -24,7 +24,10 @@ tmp/
 .licenseheader.txt
 code-graph.db/
 
-.claude/
+# Claude Code: the shared review agent and skills are tracked, the rest is local.
+.claude/*
+!.claude/agents/
+!.claude/skills/
 
 # Single-instance lock taken by dicom-gateway-tray in the folder it scans
 .dicom-gateway-tray.lock

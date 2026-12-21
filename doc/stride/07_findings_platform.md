@@ -81,10 +81,12 @@ Plan 43 (arc42 ADR-26) adds an ATNA audit trail. With `[atna.audit]`, every audi
 
 ### Metrics export
 
-With `[otel]` (off by default, arc42 ADR-28) the gateway sends metrics to an OpenTelemetry collector.
+With `[otel]` (off by default, arc42 ADR-28) the gateway sends metrics, with `traces` also traces, and with `logs` its log, to an OpenTelemetry collector.
 
-- **Content:** counts, durations and byte totals with labels from closed sets, plus the host name, instance name and version. No patient data, UIDs or addresses. With `peer_label`, calling AE titles too (`I19`). The figures still reveal how busy a site is, so use `https` beyond the local network; nothing enforces it, and `[atna] enforce` does not cover it because no patient data is sent.
+- **Content:** counts, durations and byte totals with labels from closed sets, plus the host name, instance name and version. No patient data, UIDs or addresses. With `peer_label`, calling AE titles too (`I19`). Traces follow the same rule: they carry outcomes, status codes, sizes, times and association numbers of single operations. The figures still reveal how busy a site is, so use `https` beyond the local network; nothing enforces it, and `[atna] enforce` does not cover it because no patient data is sent.
+- **`logs`** (off by default) sends what the log file holds from `log_level` (`warn`) up: peer addresses, AE titles, UIDs, file names and error texts, but no search values (arc42 §8.9). These are not chosen field by field, so treat the receiver like the log files themselves and use `https` beyond the local network; `[atna] enforce` does not check this. The queue is bounded, and lines beyond it are dropped from the export only (`D1`).
 - **`headers`** usually hold a token and are a secret in `config.toml` like the others above. They are never logged, and redirects are not followed, so they reach only the configured host.
+- **`propagate`** (off by default) takes over the trace ID and sampling decision of any HTTP client, also before authentication, and sends trace IDs to the DICOMweb backend. An unknown client could have all its requests traced and tie them to IDs of its choice, so it belongs only between systems of one operator. The queue of finished spans is bounded (8192); beyond that they are dropped (`D1`).
 - **Availability:** a slow or missing collector delays only a shutdown, by at most 3 seconds. With `peer_label`, a caller inventing AE titles adds time series; the SDK's limit per metric caps the memory this takes (`D1`).
 
 ### Service installation

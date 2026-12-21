@@ -371,7 +371,7 @@ pub fn start_fhir_backend_push_task(
                         let started = Instant::now();
                         let result = push_study(&state, &client, &study_uid).await;
                         if let Some(t) = state.gateway.perf.telemetry() {
-                            t.background(Task::FhirPush, started.elapsed(), result.is_ok());
+                            t.background(Task::FhirPush, started.elapsed(), result.is_ok(), &[]);
                         }
                         match result {
                             Ok(()) => info!(study_uid, "FHIR backend push: completed"),

@@ -34,10 +34,14 @@ mod config_routes;
 mod form;
 mod http_request_routes;
 mod log_file_routes;
+mod live_routes;
+mod login_routes;
+mod perf_routes;
 pub mod passwd;
 mod server;
 mod assoc_routes;
 mod sop_class_routes;
+mod subscription_routes;
 mod token_routes;
 
 pub use server::{spawn, AdminOptions};

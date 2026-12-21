@@ -18,7 +18,6 @@
 //! operator UI inside it would put both behind one credential.
 
 use std::{
-    convert::Infallible,
     net::SocketAddr,
     path::PathBuf,
     sync::Arc,
@@ -26,39 +25,27 @@ use std::{
 };
 
 use axum::{
-    extract::{ConnectInfo, Extension, Path, Query, Request, State},
-    http::{header, HeaderMap, HeaderValue, Method, StatusCode},
+    extract::{Query, Request, State},
+    http::{header, HeaderValue, Method, StatusCode},
     middleware::{self, Next},
-    response::{sse::{Event, KeepAlive, Sse}, Html, IntoResponse, Redirect, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
-    Form, Json, Router,
+    Json, Router,
 };
 use axum::serve::ListenerExt;
 use axum_server::{
     accept::NoDelayAcceptor,
     tls_rustls::{RustlsAcceptor, RustlsConfig},
 };
-use futures_util::{stream, Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tower_http::trace::TraceLayer;
 use anyhow::Context;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
-use dicom_gateway::{
-    observe_client::SubscriptionDto,
-    snapshot::{Hello, OpRequestsDto, PerfReportDto, Snapshot, PROTOCOL_VERSION},
-};
 
 use super::auth::{self, Account, LoginThrottle, SessionInfo, Sessions};
-use crate::tui::{wire, GatewayState};
-
-/// How often the live feed pushes a new snapshot.
-///
-/// Matches the TUI's own refresh: fast enough that a transfer appears while the
-/// operator is still watching for it, slow enough that a browser left open all
-/// day costs nothing measurable.
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+use crate::tui::GatewayState;
 
 /// Paths reachable without a session.
 ///
@@ -133,13 +120,13 @@ pub struct AdminOptions {
 
 impl AdminOptions {
     /// Whether a session is needed to see anything.
-    fn login_required(&self) -> bool {
+    pub(super) fn login_required(&self) -> bool {
         !self.accounts.is_empty()
     }
 
     /// Cookies may only be marked `Secure` where the listener speaks TLS;
     /// marking them so on plain HTTP would stop the browser returning them.
-    fn secure_cookies(&self) -> bool {
+    pub(super) fn secure_cookies(&self) -> bool {
         self.scheme == "https"
     }
 
@@ -329,8 +316,8 @@ async fn serve(state: AdminState) -> anyhow::Result<()> {
 pub(super) fn build_router(state: AdminState) -> Router {
     let router = Router::new()
         .route("/", get(index))
-        .route("/login", get(login_page).post(login_submit))
-        .route("/logout", post(logout))
+        .route("/login", get(super::login_routes::login_page).post(super::login_routes::login_submit))
+        .route("/logout", post(super::login_routes::logout))
         .route("/config", get(super::config_routes::get_config).post(super::config_routes::post_config))
         .route("/clients", get(super::clients_routes::get_clients).post(super::clients_routes::post_clients))
         .route("/audit", get(super::audit_routes::get_audit_page))
@@ -350,29 +337,33 @@ pub(super) fn build_router(state: AdminState) -> Router {
         .route("/api/probe/{kind}", post(super::config_routes::post_probe))
         .route("/api/probe/{kind}/trust", post(super::config_routes::post_trust))
         .route("/api/paths", get(super::config_routes::get_paths))
-        .route("/assets/app.js", get(app_js))
         .route("/assets/config.js", get(config_js))
         .route("/assets/clients.js", get(clients_js))
-        .route("/assets/style.css", get(style_css))
         .route("/health", get(health))
-        .route("/api/hello", get(api_hello))
-        .route("/api/snapshot", get(api_snapshot))
-        .route("/api/events", get(api_events))
+        .route("/api/hello", get(super::live_routes::api_hello))
+        .route("/api/snapshot", get(super::live_routes::api_snapshot))
+        .route("/api/events", get(super::live_routes::api_events))
         .route("/api/sop-class", get(api_sop_class))
         .route("/api/assocs/{id}", get(super::assoc_routes::api_assoc))
         .route("/api/http-requests", get(super::http_request_routes::api_http_requests))
         .route("/api/http-requests/{id}", get(super::http_request_routes::api_http_request))
-        .route("/api/subscriptions", get(api_subscriptions))
-        .route("/api/subscriptions/{id}", delete(api_delete_subscription))
-        .route("/api/perf", get(api_perf))
-        .route("/api/perf/ops/{seq}/requests", get(api_perf_op_requests))
-        .route("/api/perf/reset", post(api_perf_reset))
-        .route("/api/perf/recording", post(api_perf_recording))
+        .route("/api/subscriptions", get(super::subscription_routes::api_subscriptions))
+        .route("/api/subscriptions/{id}", delete(super::subscription_routes::api_delete_subscription))
+        .route("/api/perf", get(super::perf_routes::api_perf))
+        .route("/api/perf/ops/{seq}/requests", get(super::perf_routes::api_perf_op_requests))
+        .route("/api/perf/reset", post(super::perf_routes::api_perf_reset))
+        .route("/api/perf/recording", post(super::perf_routes::api_perf_recording))
         .route("/api/sop-classes", get(super::sop_class_routes::api_sop_classes))
         .route("/api/sop-classes/forget", post(super::sop_class_routes::api_forget))
         .route("/api/log-files", get(super::log_file_routes::api_log_files))
         .route("/api/log-files/{name}", get(super::log_file_routes::api_log_file_page))
         .route("/api/log-files/{name}/download", get(super::log_file_routes::api_log_file_download));
+    let router = APP_MODULES.iter().fold(router, |router, &(name, source)| {
+        router.route(&format!("/assets/{name}"), get(move || app_module(source)))
+    });
+    let router = STYLESHEETS.iter().fold(router, |router, &(name, source)| {
+        router.route(&format!("/assets/{name}"), get(move || stylesheet(source)))
+    });
     let router = if state.opts.allow_token_api {
         use super::token_routes::{delete_token, get_token, put_token};
         router.route("/api/backend/auth-token", get(get_token).put(put_token).delete(delete_token))
@@ -495,7 +486,7 @@ async fn require_session(
 
 /// The session cookie's raw value, so `logout` can invalidate it.
 #[derive(Clone)]
-struct SessionToken(String);
+pub(super) struct SessionToken(pub(super) String);
 
 /// A page request goes to the login form; an API request gets a 401 it can act
 /// on, because redirecting `fetch` to HTML would only produce a parse error.
@@ -518,134 +509,6 @@ fn to_root(path: &str) -> String {
         0 | 1 => String::new(),
         depth => "../".repeat(depth - 1),
     }
-}
-
-// ── Login ─────────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Deserialize)]
-struct LoginForm {
-    username: String,
-    password: String,
-}
-
-/// Render the login page with an optional message in its banner.
-fn login_html(opts: &AdminOptions, message: &str) -> Html<String> {
-    let page = include_str!("assets/login.html")
-        .replace("{{name}}", &attr_escape(opts.title_name()))
-        .replace("{{identity}}", &attr_escape(&opts.identity_label()));
-    let banner = if message.is_empty() {
-        String::new()
-    } else {
-        // Only this module's own static strings reach here.
-        format!(r#"<p class="banner">{message}</p>"#)
-    };
-    Html(page.replace("<!--banner-->", &banner))
-}
-
-async fn login_page(State(state): State<AdminState>, headers: HeaderMap) -> Response {
-    if !state.opts.login_required() {
-        return Redirect::to("./").into_response();
-    }
-
-    let signed_in = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| auth::cookie_value(h, auth::SESSION_COOKIE))
-        .and_then(|t| state.sessions.lookup(t))
-        .is_some();
-
-    if signed_in {
-        return Redirect::to("./").into_response();
-    }
-
-    login_html(&state.opts, "").into_response()
-}
-
-async fn login_submit(
-    State(state): State<AdminState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
-    Form(form): Form<LoginForm>,
-) -> Response {
-    if !state.opts.login_required() {
-        return Redirect::to("./").into_response();
-    }
-
-    let ip = peer.ip();
-
-    if let Some(wait) = state.throttle.locked_for(ip) {
-        warn!(peer = %ip, "Admin login refused: too many failed attempts");
-        return (
-            StatusCode::TOO_MANY_REQUESTS,
-            [(header::RETRY_AFTER, wait.as_secs().max(1).to_string())],
-            login_html(&state.opts, "Too many failed attempts. Try again later."),
-        )
-            .into_response();
-    }
-
-    if !auth::verify(&state.opts.accounts, form.username.trim(), &form.password) {
-        state.throttle.record_failure(ip);
-        warn!(peer = %ip, user = %form.username.trim(), "Admin login failed");
-        audit_login(&state, form.username.trim(), ip, false, crate::audit::Outcome::MinorFailure);
-        return (
-            StatusCode::UNAUTHORIZED,
-            login_html(&state.opts, "Wrong user name or password."),
-        )
-            .into_response();
-    }
-
-    state.throttle.record_success(ip);
-    let user = form.username.trim().to_string();
-    let (token, _csrf) = state.sessions.create(&user);
-    info!(peer = %ip, user = %user, "Admin login");
-    audit_login(&state, &user, ip, false, crate::audit::Outcome::Success);
-
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::LOCATION, "./".to_string()),
-            (
-                header::SET_COOKIE,
-                auth::session_cookie(
-                    &token,
-                    state.sessions.ttl(),
-                    state.opts.secure_cookies(),
-                ),
-            ),
-        ],
-    )
-        .into_response()
-}
-
-/// Record an admin UI login or logout (plan 43). A refused attempt names the
-/// user it claimed to be.
-fn audit_login(state: &AdminState, user: &str, ip: std::net::IpAddr, logout: bool, outcome: crate::audit::Outcome) {
-    if let Some(audit) = state.gateway.audit() {
-        audit.user_authentication(crate::audit::Actor::person(user, Some(ip.to_string())), logout, outcome);
-    }
-}
-
-async fn logout(State(state): State<AdminState>, req: Request) -> Response {
-    if let Some(SessionToken(token)) = req.extensions().get::<SessionToken>() {
-        state.sessions.remove(token);
-    }
-    if let Some(session) = req.extensions().get::<SessionInfo>() {
-        info!(user = %session.user, "Admin logout");
-        if let Some(ConnectInfo(peer)) = req.extensions().get::<ConnectInfo<SocketAddr>>() {
-            audit_login(&state, &session.user, peer.ip(), true, crate::audit::Outcome::Success);
-        }
-    }
-
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::LOCATION, "login".to_string()),
-            (
-                header::SET_COOKIE,
-                auth::clearing_cookie(state.opts.secure_cookies()),
-            ),
-        ],
-    )
-        .into_response()
 }
 
 // ── Static assets ─────────────────────────────────────────────────────────────
@@ -681,11 +544,25 @@ pub(super) fn attr_escape(value: &str) -> String {
         .replace('"', "&quot;")
 }
 
-async fn app_js() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("assets/app.js"),
-    )
+/// The main page's script: `app.js` and the ES modules it imports, served from
+/// `assets/` so the relative imports between them resolve behind any path prefix.
+const APP_MODULES: &[(&str, &str)] = &[
+    ("app.js", include_str!("assets/app.js")),
+    ("common.js", include_str!("assets/common.js")),
+    ("live.js", include_str!("assets/live.js")),
+    ("assocs.js", include_str!("assets/assocs.js")),
+    ("logs.js", include_str!("assets/logs.js")),
+    ("subscriptions.js", include_str!("assets/subscriptions.js")),
+    ("perf.js", include_str!("assets/perf.js")),
+    ("perf_clients.js", include_str!("assets/perf_clients.js")),
+    ("perf_slow.js", include_str!("assets/perf_slow.js")),
+    ("perf_chart.js", include_str!("assets/perf_chart.js")),
+    ("sop_classes.js", include_str!("assets/sop_classes.js")),
+    ("tabs.js", include_str!("assets/tabs.js")),
+];
+
+async fn app_module(source: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")], source)
 }
 
 async fn config_js() -> impl IntoResponse {
@@ -702,11 +579,17 @@ async fn clients_js() -> impl IntoResponse {
     )
 }
 
-async fn style_css() -> impl IntoResponse {
-    (
-        [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
-        include_str!("assets/style.css"),
-    )
+/// The admin pages' stylesheets, in the order every page links them: rules of
+/// equal weight in a later file win. A page may leave one out, never reorder.
+const STYLESHEETS: &[(&str, &str)] = &[
+    ("style.css", include_str!("assets/style.css")),
+    ("forms.css", include_str!("assets/forms.css")),
+    ("main.css", include_str!("assets/main.css")),
+    ("pages.css", include_str!("assets/pages.css")),
+];
+
+async fn stylesheet(source: &'static str) -> impl IntoResponse {
+    ([(header::CONTENT_TYPE, "text/css; charset=utf-8")], source)
 }
 
 /// Liveness, plus which run of the process is answering.
@@ -719,130 +602,6 @@ async fn health(State(state): State<AdminState>) -> Response {
         "ok",
     )
         .into_response()
-}
-
-// ── Live state ────────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-struct Cursors {
-    #[serde(default)]
-    since_log_seq: u64,
-    #[serde(default)]
-    since_xfer_seq: u64,
-}
-
-fn hello(state: &AdminState) -> Hello {
-    Hello {
-        proto: PROTOCOL_VERSION,
-        pid: std::process::id(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        started_unix: state.started_unix,
-        instance: state.opts.instance.clone(),
-        allow_control: state.opts.allow_control,
-        cfg: wire::config_to_dto(&state.gateway.cfg),
-    }
-}
-
-async fn api_hello(State(state): State<AdminState>) -> Json<Hello> {
-    Json(hello(&state))
-}
-
-async fn api_snapshot(
-    State(state): State<AdminState>,
-    Query(cursors): Query<Cursors>,
-) -> Json<Snapshot> {
-    let mut snapshot = wire::capture(
-        &state.gateway,
-        cursors.since_log_seq,
-        cursors.since_xfer_seq,
-    );
-    snapshot.closed_scp_assocs = wire::closed_scp_assocs(&state.gateway);
-    Json(snapshot)
-}
-
-/// Cursor state carried across one client's live feed.
-struct Feed {
-    state: AdminState,
-    log_seq: u64,
-    xfer_seq: u64,
-    /// Session this feed belongs to, re-checked on every tick.
-    ///
-    /// A stream opened once would otherwise outlive the session that opened
-    /// it: the middleware only runs at connect time, and this connection stays
-    /// open for as long as the tab does.
-    token: Option<String>,
-}
-
-/// Server-sent events: one `hello`, then a `snapshot` every [`POLL_INTERVAL`].
-///
-/// Each snapshot carries only what is newer than the cursors the feed already
-/// delivered, and the high-water marks alongside — so a client whose connection
-/// stalled long enough to fall out of the ring buffer can tell it has a gap
-/// instead of rendering a plausible but incomplete history.
-async fn api_events(
-    State(state): State<AdminState>,
-    Query(cursors): Query<Cursors>,
-    req: Request,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let greeting = Event::default()
-        .event("hello")
-        .json_data(hello(&state))
-        .unwrap_or_else(|e| Event::default().event("error").data(e.to_string()));
-
-    let token = req
-        .extensions()
-        .get::<SessionToken>()
-        .map(|SessionToken(t)| t.clone());
-
-    let feed = Feed {
-        state,
-        log_seq: cursors.since_log_seq,
-        xfer_seq: cursors.since_xfer_seq,
-        token,
-    };
-
-    let snapshots = stream::unfold(feed, |mut feed| async move {
-        // Checked before sleeping as well as during: a receiver cloned after
-        // the signal fired would otherwise wait a full interval to notice.
-        if *feed.state.stop_rx.borrow() {
-            return None;
-        }
-        tokio::select! {
-            _ = feed.state.stop_rx.changed() => return None,
-            _ = tokio::time::sleep(POLL_INTERVAL) => {}
-        }
-
-        if feed.state.opts.login_required() {
-            let alive = feed
-                .token
-                .as_deref()
-                .and_then(|t| feed.state.sessions.lookup(t))
-                .is_some();
-            if !alive {
-                debug!("Admin live feed closed: session expired");
-                return None;
-            }
-        }
-
-        let mut snapshot = wire::capture(&feed.state.gateway, feed.log_seq, feed.xfer_seq);
-        snapshot.closed_scp_assocs = wire::closed_scp_assocs(&feed.state.gateway);
-        feed.log_seq = snapshot.log_seq;
-        feed.xfer_seq = snapshot.xfer_seq;
-
-        let event = match Event::default().event("snapshot").json_data(&snapshot) {
-            Ok(event) => event,
-            Err(e) => {
-                // Unreachable for these types; ending the feed is better than
-                // looping on an error the client cannot act on.
-                debug!(error = %e, "Cannot encode admin snapshot; ending feed");
-                return None;
-            }
-        };
-        Some((Ok(event), feed))
-    });
-
-    Sse::new(stream::once(async move { Ok(greeting) }).chain(snapshots))
-        .keep_alive(KeepAlive::default())
 }
 
 // ── Lookups ───────────────────────────────────────────────────────────────────
@@ -874,236 +633,6 @@ pub(super) fn sop_class_name(uid: &str) -> String {
         .by_uid(uid)
         .map(|e| e.name.to_string())
         .unwrap_or_default()
-}
-
-// ── Performance ───────────────────────────────────────────────────────────────
-
-#[derive(Debug, Clone, Default, Deserialize)]
-struct PerfCursors {
-    #[serde(default)]
-    since_op_seq: u64,
-    #[serde(default)]
-    since_assoc_seq: u64,
-    #[serde(default)]
-    generation: u64,
-    /// Client ids to summarise the operations of, separated by `\` — the one
-    /// character neither an AE title nor an address or host name contains.
-    #[serde(default)]
-    clients: String,
-}
-
-/// Timings for the Performance tab: records newer than the cursors, plus the
-/// current aggregates.
-///
-/// Fetched by the tab while it is open rather than pushed through the live
-/// feed, which every open page receives every second whatever tab it shows.
-async fn api_perf(
-    State(state): State<AdminState>,
-    Query(cursors): Query<PerfCursors>,
-) -> Json<PerfReportDto> {
-    let clients: Vec<String> =
-        cursors.clients.split('\\').filter(|id| !id.is_empty()).map(str::to_string).collect();
-    Json(state.gateway.perf.report_for(
-        cursors.since_op_seq,
-        cursors.since_assoc_seq,
-        cursors.generation,
-        &clients,
-    ))
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize)]
-struct PerfGeneration {
-    #[serde(default)]
-    generation: u64,
-}
-
-/// The DICOMweb backend requests of one operation, for its detail dialog.
-///
-/// Fetched when the dialog opens rather than carried in the 2 s poll, which
-/// would otherwise repeat up to fifty rows per operation. 404 once the
-/// operation has left the ring or the measurements were reset since
-/// `generation`.
-async fn api_perf_op_requests(
-    State(state): State<AdminState>,
-    Path(seq): Path<u64>,
-    Query(query): Query<PerfGeneration>,
-) -> Result<Json<OpRequestsDto>, StatusCode> {
-    state
-        .gateway
-        .perf
-        .op_requests(seq, query.generation)
-        .map(Json)
-        .ok_or(StatusCode::NOT_FOUND)
-}
-
-/// Discard every measurement, so a benchmark run starts from nothing.
-///
-/// CSRF-checked by `require_session` like every other POST. Not gated on
-/// `allow_control`: it removes measurements, never data.
-async fn api_perf_reset(State(state): State<AdminState>, req: Request) -> StatusCode {
-    let who = req
-        .extensions()
-        .get::<SessionInfo>()
-        .map(|s| s.user.clone())
-        .unwrap_or_else(|| "(no login configured)".to_string());
-    state.gateway.perf.reset();
-    info!(user = %who, "Performance measurements reset from the admin UI");
-    StatusCode::NO_CONTENT
-}
-
-#[derive(Debug, Deserialize)]
-struct RecordingChange {
-    kind: String,
-    recorded: bool,
-}
-
-/// Switch recording of one operation kind on or off until the next restart.
-///
-/// `[performance] exclude` decides again at startup. This is for "measure the
-/// change feed for a minute" without the restart a configuration save causes,
-/// which would also discard everything measured so far. Gated like reset.
-async fn api_perf_recording(
-    State(state): State<AdminState>,
-    session: Option<Extension<SessionInfo>>,
-    Json(change): Json<RecordingChange>,
-) -> Result<StatusCode, ApiError> {
-    let kind = crate::perf::OpKind::from_id(&change.kind).ok_or_else(|| {
-        ApiError::new(StatusCode::BAD_REQUEST, format!("unknown operation kind: {}", change.kind))
-    })?;
-    state.gateway.perf.set_recorded(kind, change.recorded);
-    let who = session
-        .map(|Extension(s)| s.user)
-        .unwrap_or_else(|| "(no login configured)".to_string());
-    info!(
-        user = %who,
-        kind = kind.id(),
-        recorded = change.recorded,
-        "Performance recording changed from the admin UI until restart"
-    );
-    Ok(StatusCode::NO_CONTENT)
-}
-
-// ── FHIR subscriptions ────────────────────────────────────────────────────────
-
-#[derive(Debug, Serialize)]
-struct Subscriptions {
-    items: Vec<SubscriptionDto>,
-}
-
-async fn api_subscriptions(
-    State(state): State<AdminState>,
-) -> Result<Json<Subscriptions>, ApiError> {
-    let store = state
-        .gateway
-        .archive_store
-        .get()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "archive backend not configured"))?;
-
-    let rows = store
-        .list_subscriptions()
-        .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("cannot list subscriptions: {e}")))?;
-
-    Ok(Json(Subscriptions {
-        items: rows
-            .into_iter()
-            .map(|r| SubscriptionDto {
-                id: r.id,
-                status: r.status,
-                criteria: r.criteria,
-                reason: r.reason,
-                endpoint: r.endpoint,
-                payload_type: r.payload_type,
-                headers: r.headers,
-                created_at: r.created_at,
-                error_message: r.error_message,
-            })
-            .collect(),
-    }))
-}
-
-async fn api_delete_subscription(
-    State(state): State<AdminState>,
-    Path(id): Path<String>,
-    req: Request,
-) -> Result<StatusCode, ApiError> {
-    if !state.opts.allow_control {
-        return Err(ApiError::new(
-            StatusCode::FORBIDDEN,
-            "read-only — set [observe] allow_control = true to permit deletion",
-        ));
-    }
-    let who = req
-        .extensions()
-        .get::<SessionInfo>()
-        .map(|s| s.user.clone())
-        .unwrap_or_else(|| "(no login configured)".to_string());
-
-    let store = state
-        .gateway
-        .archive_store
-        .get()
-        .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "archive backend not configured"))?;
-
-    match store.delete_subscription(&id) {
-        Ok(true) => {
-            info!(subscription = %id, user = %who, "FHIR subscription deleted from the admin UI");
-            Ok(StatusCode::NO_CONTENT)
-        }
-        Ok(false) => Err(ApiError::new(
-            StatusCode::NOT_FOUND,
-            format!("no such subscription: {id}"),
-        )),
-        Err(e) => Err(ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("cannot delete subscription: {e}"),
-        )),
-    }
-}
-
-#[cfg(test)]
-mod audit_tests {
-    use std::sync::Arc;
-
-    use super::super::auth::{hash_password, Account};
-    use super::super::sop_class_routes::tests::{gateway, serve};
-    use crate::audit::{context::AuditContext, Actor, AuditSink, EventKind, Outcome};
-
-    /// A wrong password and a right one: two User Authentication records,
-    /// each naming the user claimed and the address it came from.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn logins_are_audited_with_their_outcome() {
-        let gateway = gateway();
-        let (sink, mut rx) = AuditSink::channel(16);
-        gateway.set_audit(Arc::new(AuditContext::new(sink, Actor::dicom_node("GATEWAY", None, None))));
-        let accounts = vec![Account { name: "op".to_string(), hash: hash_password("right").unwrap() }];
-        let addr = serve(gateway, accounts).await;
-
-        let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        for password in ["wrong", "right"] {
-            client
-                .post(format!("http://{addr}/login"))
-                .header("Content-Type", "application/x-www-form-urlencoded")
-                .body(format!("username=op&password={password}"))
-                .send()
-                .await
-                .unwrap();
-        }
-
-        let outcomes: Vec<(Outcome, bool, String, Option<String>)> = std::iter::from_fn(|| rx.try_recv().ok())
-            .map(|e| match e.kind {
-                EventKind::UserAuthentication { outcome, logout, user, .. } => (outcome, logout, user.user_id, user.address),
-                other => panic!("{other:?}"),
-            })
-            .collect();
-        let local = Some("127.0.0.1".to_string());
-        assert_eq!(
-            outcomes,
-            [
-                (Outcome::MinorFailure, false, "op".to_string(), local.clone()),
-                (Outcome::Success, false, "op".to_string(), local),
-            ]
-        );
-    }
 }
 
 // ── Audit ─────────────────────────────────────────────────────────────────────
@@ -1159,6 +688,66 @@ mod tests {
         assert_eq!(super::to_root("/config"), "");
         assert_eq!(super::to_root("/x/y"), "../");
         assert_eq!(super::to_root("/x/y/z"), "../../");
+    }
+
+    /// Every module `app.js` imports, directly or not, is served from `assets/`:
+    /// one left out of `APP_MODULES` stops the whole page from loading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_imported_module_is_served() {
+        let addr = serve(gateway(), Vec::new()).await;
+        let mut todo = vec!["app.js".to_string()];
+        let mut seen = std::collections::BTreeSet::new();
+        while let Some(name) = todo.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            let (status, body) = request(addr, "GET", &format!("/assets/{name}"), None, "").await;
+            assert_eq!(status, 200, "assets/{name}");
+            for line in body.lines() {
+                if let Some(rest) = line.split(" from './").nth(1) {
+                    todo.push(rest.trim_end_matches("';").to_string());
+                }
+            }
+        }
+        let served: std::collections::BTreeSet<_> = super::APP_MODULES.iter().map(|(n, _)| n.to_string()).collect();
+        assert_eq!(seen, served, "a module is served but never imported, or the other way round");
+    }
+
+    /// Every page links the stylesheets it uses in the order of `STYLESHEETS`,
+    /// each of them is served, and none is served that no page links.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_page_links_the_stylesheets_in_order() {
+        let pages = [
+            ("index.html", include_str!("assets/index.html")),
+            ("login.html", include_str!("assets/login.html")),
+            ("audit.html", include_str!("assets/audit.html")),
+            ("patients.html", include_str!("assets/patients.html")),
+            ("config_page.rs", include_str!("config_page.rs")),
+            ("clients_page.rs", include_str!("clients_page.rs")),
+        ];
+        let order: Vec<&str> = super::STYLESHEETS.iter().map(|(n, _)| *n).collect();
+        let mut linked = std::collections::BTreeSet::new();
+        for (page, html) in pages {
+            let sheets: Vec<&str> = html
+                .split(r#"<link rel="stylesheet" href="assets/"#)
+                .skip(1)
+                .map(|rest| rest.split('"').next().unwrap())
+                .collect();
+            assert!(!sheets.is_empty(), "{page} links no stylesheet");
+            let positions: Vec<usize> = sheets
+                .iter()
+                .map(|s| order.iter().position(|o| o == s).unwrap_or_else(|| panic!("{page}: {s} is not served")))
+                .collect();
+            assert!(positions.windows(2).all(|w| w[0] < w[1]), "{page} links {sheets:?}, out of order");
+            linked.extend(sheets);
+        }
+        assert_eq!(linked, order.iter().copied().collect(), "a stylesheet is served but no page links it");
+
+        let addr = serve(gateway(), Vec::new()).await;
+        for name in order {
+            let (status, _) = request(addr, "GET", &format!("/assets/{name}"), None, "").await;
+            assert_eq!(status, 200, "assets/{name}");
+        }
     }
 
     #[tokio::test(flavor = "multi_thread")]

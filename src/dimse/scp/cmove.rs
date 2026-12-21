@@ -17,25 +17,69 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
 use dicom_ul::association::{Association, server::ServerAssociation, CloseSocket, SyncAssociation};
-use tracing::{info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::audit::{context::Parties, Actor, AlertKind};
 use crate::backend::Backend;
-use crate::config::{cmove_associations, Config, DimseClientConfig, MoveDestinationConfig, RetrieveMethod};
+use crate::config::{
+    cmove_associations, Config, DimseClientConfig, DimseService, MoveDestinationConfig, RetrieveMethod,
+};
 use crate::dimse::{
     build_cmove_rsp_command, DimseCommand,
-    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_MOVE_DESTINATION_UNKNOWN, STATUS_PENDING, STATUS_SUCCESS,
-    STATUS_WARNING_SUBOP_INCOMPLETE,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_MOVE_DESTINATION_UNKNOWN, STATUS_PENDING,
+    STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS, STATUS_WARNING_SUBOP_INCOMPLETE,
 };
 use crate::perf::OpMeter;
 use crate::push::{execute_push, PushDelivery};
-use crate::tui::GatewayState;
+use crate::tui::{GatewayState, ScpOp};
 
+use super::association::{refuse_unserved, AssocContext};
 use super::mapping::{query_level, split_uid_list};
 use super::pdu::{decode_dataset, send_command};
 
+/// Answer a C-MOVE-RQ, failures included, and return the status sent.
+pub(super) async fn serve_cmove<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx: &AssocContext<'_>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    meter: &OpMeter,
+) -> u16
+where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+           destination = %cmd.move_destination, ctx_id, ts = %ts_uid, "C-MOVE-RQ received");
+    if refuse_unserved(assoc, ctx, DimseService::CMove, cmd, ctx_id, meter, |status| {
+        build_cmove_rsp_command(&cmd.affected_sop_class, cmd.message_id, status, 0, 0, 0, 0)
+    }) {
+        return STATUS_SOP_CLASS_NOT_SUPPORTED;
+    }
+    ctx.guard.set_op(ScpOp::CMove);
+    let status = match handle_cmove(
+        assoc, cmd, id_bytes, ctx_id, ts_uid, ctx.backend, ctx.config, &ctx.peer_ip,
+        ctx.guard.gateway_state(), ctx.token.as_deref(), meter, ctx.parties.as_ref(),
+    ).await {
+        Ok(status) => status,
+        Err(e) => {
+            error!(error = %e, "C-MOVE processing error");
+            let rsp = build_cmove_rsp_command(
+                &cmd.affected_sop_class, cmd.message_id,
+                STATUS_FAILURE_CANNOT_UNDERSTAND, 0, 0, 0, 0,
+            );
+            let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)));
+            STATUS_FAILURE_CANNOT_UNDERSTAND
+        }
+    };
+    ctx.guard.set_op(ScpOp::Idle);
+    status
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_cmove<S>(
+async fn handle_cmove<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     id_bytes: &[u8],

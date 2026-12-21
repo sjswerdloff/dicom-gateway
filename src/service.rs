@@ -141,6 +141,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     let gateway = crate::tui::GatewayState::new(gateway_cfg);
     let unknown_perf_kinds = gateway.perf.configure(&config.performance.exclude);
 
+    let log_export = crate::telemetry::log_export(&config, &config_path);
     // Without this a service produced no log file at all — the config's
     // `[log] file` setting was simply never acted on.
     crate::init_logging(
@@ -148,6 +149,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         &config_path,
         false,
         std::sync::Arc::clone(&gateway),
+        &log_export,
     )?;
     for id in unknown_perf_kinds {
         tracing::warn!(entry = %id, "Unknown operation kind in [performance] exclude; ignored");
@@ -159,6 +161,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
             error = %format!("{e:#}"),
             "Refusing to start: the configuration is not one the gateway can run"
         );
+        if let Ok(Some(logs)) = log_export {
+            logs.stop(crate::telemetry::STOP_LIMIT);
+        }
         return Err(e);
     }
 
@@ -197,7 +202,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     // Before the listeners and the admin UI read their certificates.
     let cert_baseline = crate::cert_watch::Baseline::take(&config, &config_path);
     // Before the runtime: its HTTP client is a blocking one.
-    let telemetry = crate::telemetry::start(&config, &config_path, &gateway);
+    let telemetry = crate::telemetry::start(&config, &config_path, &gateway, log_export);
     let admin_opts = crate::admin::prepare(&config, &config_path);
     let archive_browser_opts = crate::archive_browser::prepare(&config);
 
@@ -234,9 +239,6 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     if let Some(store) = gateway_for_shutdown.archive_store.get() {
         store.checkpoint();
     }
-    if let Some(telemetry) = telemetry {
-        telemetry.stop(crate::telemetry::STOP_LIMIT);
-    }
 
     let exit_code = match result {
         // A clean stop the SCM should undo: the failure actions (with the
@@ -251,6 +253,10 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
             ServiceExitCode::ServiceSpecific(1)
         }
     };
+    // Last, so that the lines above are exported too.
+    if let Some(telemetry) = telemetry {
+        telemetry.stop(crate::telemetry::STOP_LIMIT);
+    }
 
     status_handle
         .set_service_status(ScmStatus {

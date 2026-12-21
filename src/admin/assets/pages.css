@@ -1,0 +1,145 @@
+/*
+ * DICOM Gateway admin UI: the clients, patients and audit pages, and
+ * a few table rules the main page uses too.
+ *
+ * Linked last: see the order in style.css.
+ */
+
+/* ── Clients page ────────────────────────────────────────────────────────── */
+
+.clients-page .clients-table td { vertical-align: top; }
+
+/* A row's actions open underneath it instead of widening the table. */
+.client-actions summary { cursor: pointer; color: var(--accent); white-space: nowrap; }
+.client-actions[open] { min-width: 420px; }
+.client-actions form { margin-top: 8px; text-align: left; }
+.client-actions .row-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+
+.new-client > summary { cursor: pointer; list-style: none; }
+.new-client > summary::-webkit-details-marker { display: none; }
+.new-client > summary h2 { display: inline; }
+.new-client > summary h2::after { content: " ▸"; color: var(--muted); }
+.new-client[open] > summary h2::after { content: " ▾"; }
+.new-client-form h3,
+.server-cert-form h3 { margin: 18px 0 8px; font-size: 14px; }
+
+.csr-field textarea { font-family: var(--mono); font-size: 11px; width: 100%; }
+.csr-field.inactive { opacity: 0.5; }
+
+.issued a.button {
+  display: inline-block;
+  padding: 8px 14px;
+  border-radius: 6px;
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  text-decoration: none;
+}
+.issued a.button:hover { filter: brightness(1.1); }
+
+form.inline { display: inline; }
+
+/* ── Clients page help ───────────────────────────────────────────────────── */
+
+.help-menu > summary {
+  list-style: none;
+  cursor: pointer;
+  font-size: 18px;
+  line-height: 1;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface);
+  user-select: none;
+}
+.help-menu > summary::-webkit-details-marker { display: none; }
+.help-menu > summary:hover,
+.help-menu[open] > summary { border-color: var(--accent); color: var(--accent); }
+
+.help-panel {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: min(460px, 100vw);
+  overflow-y: auto;
+  padding: 14px 22px 40px;
+  background: var(--surface);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  box-shadow: -6px 0 24px rgba(0, 0, 0, 0.18);
+  z-index: 60;
+  text-align: left;
+  font-size: 13px;
+  line-height: 1.55;
+}
+.help-head { display: flex; align-items: center; justify-content: space-between; }
+.help-head h2 { margin: 0; }
+.help-close { font-size: 14px; padding: 2px 8px; }
+.help-toc { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 10px 0 4px; font-size: 12px; }
+.help-toc a, .help-panel a { color: var(--accent); text-decoration: none; }
+.help-toc a:hover, .help-panel a:hover { text-decoration: underline; }
+.help-panel section { padding-top: 6px; border-top: 1px solid var(--border); margin-top: 14px; scroll-margin-top: 8px; }
+.help-panel section.flash { animation: help-flash 1.2s ease-out; }
+@keyframes help-flash { from { background: color-mix(in srgb, var(--accent) 18%, transparent); } to { background: transparent; } }
+.help-panel h3 { margin: 6px 0; font-size: 14px; }
+.help-panel dt { font-weight: 600; margin-top: 8px; }
+.help-panel dd { margin: 2px 0 0 0; }
+.help-panel ul { padding-left: 18px; margin: 6px 0; }
+.help-panel p { margin: 6px 0; }
+.help-panel code { font-family: var(--mono); font-size: 12px; }
+
+.help-link {
+  display: inline-block;
+  width: 17px;
+  height: 17px;
+  margin-left: 7px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  vertical-align: middle;
+  color: var(--muted);
+  text-decoration: none;
+}
+.help-link:hover { border-color: var(--accent); color: var(--accent); }
+
+/* ── Patients page (plan 32) ─────────────────────────────────────────────── */
+.patients .patient-row { cursor: pointer; }
+.patients .patient-row:hover { background: var(--bg); }
+.mark-inconsistent { color: var(--warn); font-weight: 600; }
+.patients .studies-row > td { background: var(--bg); padding: 8px 12px 12px 40px; }
+.patients .studies-row button { margin-top: 8px; }
+.grid .mono, .grid .uid { font-family: var(--mono); font-size: 12px; }
+.grid .uid { color: var(--muted); overflow-wrap: anywhere; }
+#dialog-preview .grid td.changes { color: var(--warn); }
+#dialog-preview .grid tr.target td { font-weight: 600; border-top: 2px solid var(--border); }
+#survivor-choices { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
+h2 .controls input[type="search"] { font: inherit; padding: 3px 8px; }
+
+/* Audit page (plan 44) */
+#audit-table tbody tr[data-seq] { cursor: pointer; }
+#audit-table td.error { color: var(--error); }
+.field input[type="datetime-local"] {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+}
+.audit-raw {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--mono);
+  font-size: 12px;
+  max-height: 360px;
+  overflow: auto;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px;
+}

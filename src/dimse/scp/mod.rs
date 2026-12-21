@@ -10,6 +10,7 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
+mod association;
 pub mod handler;
 pub mod mapping;
 mod run;

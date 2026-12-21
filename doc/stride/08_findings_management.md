@@ -23,7 +23,7 @@ Each runs on its own address, apart from the DICOMweb router. That separation is
 
 ### Admin UI: listener rules
 
-`[admin]` is off by default. When on, it binds `127.0.0.1:8443` unless `bind_addr` says otherwise. `AdminConfig::listen_refusal` (`src/config.rs`) enforces the rules for a non-loopback address:
+`[admin]` is off by default. When on, it binds `127.0.0.1:8443` unless `bind_addr` says otherwise. `AdminConfig::listen_refusal` (`src/config/admin.rs`) enforces the rules for a non-loopback address:
 
 - **TLS is required**, from the admin listener's own `tls_cert` / `tls_key`. It never borrows the frontend certificate, so rotating one does not affect the other. `allow_network_without_tls` waives this for closed test networks.
 - **At least one account is required** (`[[admin.users]]` with a `password_hash`). `allow_network_without_login` waives this.
