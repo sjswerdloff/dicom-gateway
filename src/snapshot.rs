@@ -23,9 +23,16 @@
 use serde::{Deserialize, Serialize};
 
 
-/// Wire format version.  Bumped whenever the payload changes shape; client and
-/// service must agree exactly, because a partially-understood snapshot would
-/// render a plausible but wrong picture of a live system.
+/// Wire format version; the tray and `attach` refuse a service that speaks
+/// another one.
+///
+/// Raised only for a change an older or newer peer would misread: a field
+/// renamed, removed or given another type, or a value whose meaning changes
+/// under the same name. That last case is the one to watch, because a
+/// partially-understood snapshot renders a plausible but wrong picture of a
+/// live system. A new field with `#[serde(default)]` keeps the version: an
+/// older peer ignores it and a newer one fills in the default, so a tray and
+/// a service of slightly different builds still work together.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 // ── Enum mirrors ──────────────────────────────────────────────────────────────

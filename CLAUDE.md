@@ -141,6 +141,10 @@ Web UI
   section function and its `apply_…`) and `doc/manual/03_configuration_reference.md`.
   A key missing from one direction is silently lost on save. `[observe]` and `[admin]`
   are deliberately not editable from the browser.
+- **The snapshot format** (`src/snapshot.rs`) grows by new fields with
+  `#[serde(default)]`, so a tray and a service of different builds still connect.
+  Raise `PROTOCOL_VERSION` only when a field is renamed, removed, retyped or changes
+  meaning; the tray and `attach` then refuse the other version.
 - Non-standard extensions are off by default, archive-only and named as non-standard.
 - dicom-rs workarounds are commented where they are used.
 
