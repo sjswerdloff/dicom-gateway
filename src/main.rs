@@ -247,21 +247,30 @@ fn main() -> Result<()> {
                 let stop_tx_signal = Arc::clone(&stop_tx);
                 tokio::spawn(async move {
                     #[cfg(unix)]
-                    {
+                    let mut sigterm = {
                         use tokio::signal::unix::{signal, SignalKind};
-                        let mut sigterm = signal(SignalKind::terminate())
-                            .expect("Failed to register SIGTERM handler");
+                        signal(SignalKind::terminate()).expect("Failed to register SIGTERM handler")
+                    };
+                    // Shutdown waits for open DIMSE associations, which can take
+                    // as long as a transfer does. A second signal is the way out.
+                    for signals_seen in 1u32.. {
+                        #[cfg(unix)]
                         tokio::select! {
                             _ = tokio::signal::ctrl_c() => {}
                             _ = sigterm.recv() => {}
                         }
+                        #[cfg(windows)]
+                        tokio::signal::ctrl_c()
+                            .await
+                            .expect("Failed to register Ctrl-C handler");
+                        if signals_seen == 1 {
+                            info!("Shutdown signal received; open associations finish first (signal again to stop now)");
+                            stop_tx_signal.send(true).ok();
+                        } else {
+                            warn!("Second shutdown signal; stopping without waiting for open associations");
+                            std::process::exit(130);
+                        }
                     }
-                    #[cfg(windows)]
-                    tokio::signal::ctrl_c()
-                        .await
-                        .expect("Failed to register Ctrl-C handler");
-                    info!("Shutdown signal received");
-                    stop_tx_signal.send(true).ok();
                 });
 
                 spawn_config_watcher(

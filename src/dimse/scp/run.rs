@@ -14,8 +14,10 @@
 
 use anyhow::{Context, Result};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
+use tokio::task::{JoinError, JoinSet};
 use tracing::{error, info, warn};
 
 use crate::{
@@ -45,16 +47,39 @@ fn refuse(
     tokio::task::spawn_blocking(move || reject_connection(stream, meter));
 }
 
+/// How often a shutdown that is waiting on open associations says so.
+const DRAIN_PROGRESS_EVERY: Duration = Duration::from_secs(10);
+
 pub async fn run(
     config: Config,
     backend: Arc<Backend>,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
     let bind_addr = format!("{}:{}", config.frontend.scp.host, config.frontend.scp.port);
     let listener = TcpListener::bind(&bind_addr)
         .await
         .with_context(|| format!("Cannot bind DICOM SCP to {}", bind_addr))?;
+    serve(listener, config, backend, shutdown, gateway).await
+}
+
+/// Accept associations on `listener` until `shutdown` is set, then stop
+/// accepting and wait for every association already admitted to end.
+///
+/// The wait is what lets a config-change restart (and the service's SCM
+/// restart) happen without cutting a transfer short: each open association
+/// ends the way it would have without a shutdown, by the peer's release or
+/// abort, or by the idle timeout if the peer goes silent.
+async fn serve(
+    listener: TcpListener,
+    config: Config,
+    backend: Arc<Backend>,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    gateway: Arc<GatewayState>,
+) -> Result<()> {
+    let bind_addr = listener
+        .local_addr()
+        .map_or_else(|_| format!("{}:{}", config.frontend.scp.host, config.frontend.scp.port), |a| a.to_string());
 
     // Build TLS config once, shared across all accepted connections.
     let tls_config = match frontend_tls::for_listener(&config.frontend, FrontendListener::Dimse)? {
@@ -99,6 +124,10 @@ pub async fn run(
         idle_timeout_secs = config.frontend.scp.idle_timeout_secs,
         "SCP admission limits"
     );
+
+    // Every admitted association, so shutdown can wait for them. Finished
+    // ones are reaped in the loop below, so the set holds only open ones.
+    let mut associations = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -166,7 +195,7 @@ pub async fn run(
                         let guard = gateway.register_scp_assoc(peer_addr.to_string());
                         let admission = Admission::new(permit, peer_slot);
 
-                        tokio::spawn(async move {
+                        associations.spawn(async move {
                             if let Err(e) = handle_connection(std_stream, &config, &backend, tls, &pipelines, guard, admission).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
@@ -177,6 +206,9 @@ pub async fn run(
                     }
                 }
             }
+            Some(ended) = associations.join_next(), if !associations.is_empty() => {
+                log_handler_end(ended);
+            }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
                     info!("SCP received shutdown signal");
@@ -186,6 +218,168 @@ pub async fn run(
         }
     }
 
+    // Closed first, so nothing new is admitted while the open ones finish.
+    drop(listener);
+    drain(&mut associations, DRAIN_PROGRESS_EVERY).await;
+
     info!("DICOM SCP stopped");
     Ok(())
+}
+
+/// Wait until every association in `associations` has ended, saying how many
+/// remain every `progress_every`. There is no deadline: an active transfer is
+/// allowed to finish, and a silent peer is ended by the idle timeout.
+async fn drain(associations: &mut JoinSet<()>, progress_every: Duration) {
+    if associations.is_empty() {
+        return;
+    }
+    info!(
+        open = associations.len(),
+        "SCP no longer accepting; waiting for open associations to finish"
+    );
+    let mut progress = tokio::time::interval_at(tokio::time::Instant::now() + progress_every, progress_every);
+    while !associations.is_empty() {
+        tokio::select! {
+            Some(ended) = associations.join_next() => log_handler_end(ended),
+            _ = progress.tick() => {
+                info!(open = associations.len(), "Still waiting for open associations to finish");
+            }
+        }
+    }
+    info!("All open associations have finished");
+}
+
+/// A handler that returned has already logged its own error; only a panic or
+/// a cancellation is left to report here.
+fn log_handler_end(ended: Result<(), JoinError>) {
+    if let Err(e) = ended {
+        error!(error = %e, "Association handler did not finish normally");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Shutdown while associations are open (#21). The states an association
+    //! can be in when shutdown arrives: none open; mid-association with more
+    //! to send; connected but silent. Each must end with `serve` returning,
+    //! and only the first may return before the association ends.
+    use super::{drain, serve};
+    use crate::config::Config;
+    use crate::dimse::scp::handler::tests::{scu_cfg, test_backend, test_gateway};
+    use crate::dimse::scu::client::{establish_association_cstore, IMPLICIT_VR_LE};
+    use crate::dimse::scu::cstore::{execute_cstore, find_pc_for_abstract_syntax};
+    use std::sync::{mpsc, Arc};
+    use std::time::{Duration, Instant};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinSet;
+
+    const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
+
+    fn config(toml_text: &str) -> Config {
+        toml::from_str(toml_text).expect("test config parses")
+    }
+
+    #[tokio::test]
+    async fn drain_of_nothing_returns_at_once() {
+        let mut none = JoinSet::new();
+        tokio::time::timeout(Duration::from_millis(100), drain(&mut none, Duration::from_secs(10)))
+            .await
+            .expect("an empty drain does not wait");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_with_nothing_open_stops_at_once() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, config(""), Arc::new(backend), stop_rx, test_gateway()));
+
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("serve returned")
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The case Stuart asked for: shutdown arrives between instances of a
+    /// transfer. The rest of the transfer is stored, the release is answered,
+    /// and only then does `serve` return. A new connection is refused meanwhile.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_mid_association_lets_the_transfer_finish() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, store_calls) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, config(""), Arc::new(backend), stop_rx, test_gateway()));
+
+        let (first_stored, wait_first) = mpsc::channel();
+        let (go_on, wait_go) = mpsc::channel::<()>();
+        let scu = std::thread::spawn(move || {
+            let sop_class = CT_STORAGE.to_string();
+            let mut assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(sop_class.clone(), IMPLICIT_VR_LE.to_string())],
+                None,
+            )
+            .unwrap();
+            let pc_id = find_pc_for_abstract_syntax(&assoc, &sop_class).unwrap();
+            execute_cstore(&mut assoc, pc_id, &sop_class, "1.2.3.1", vec![0u8; 4].into(), 1, None).unwrap();
+            first_stored.send(()).unwrap();
+            wait_go.recv().unwrap();
+            for (i, sop) in ["1.2.3.2", "1.2.3.3"].into_iter().enumerate() {
+                execute_cstore(&mut assoc, pc_id, &sop_class, sop, vec![0u8; 4].into(), i as u16 + 2, None)
+                    .unwrap();
+            }
+            crate::test_support::release_ok(assoc.release());
+        });
+
+        tokio::task::spawn_blocking(move || wait_first.recv().unwrap()).await.unwrap();
+        stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!server.is_finished(), "serve must wait for the open association");
+        assert!(
+            std::net::TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_err(),
+            "nothing new is accepted once shutdown has begun"
+        );
+
+        go_on.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("serve returned once the association was released")
+            .unwrap()
+            .unwrap();
+        tokio::task::spawn_blocking(move || scu.join()).await.unwrap().expect("SCU saw every response and the release");
+
+        let stored: Vec<String> =
+            store_calls.lock().unwrap().iter().map(|c| c.sop_instance_uid.clone()).collect();
+        assert_eq!(stored, ["1.2.3.1", "1.2.3.2", "1.2.3.3"]);
+    }
+
+    /// A peer that connects and says nothing holds shutdown only until the
+    /// idle timeout, so the drain needs no deadline of its own.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_with_a_silent_peer_ends_at_the_idle_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let cfg = config("[frontend.scp]\nidle_timeout_secs = 1\n");
+        let server = tokio::spawn(serve(listener, cfg, Arc::new(backend), stop_rx, test_gateway()));
+
+        let silent = std::net::TcpStream::connect(addr).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!server.is_finished(), "serve waits for the silent peer too");
+
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("the idle timeout ended the silent association")
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "ended by the 1 s idle timeout, not something slower");
+        drop(silent);
+    }
 }
