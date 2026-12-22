@@ -316,7 +316,11 @@ An instance restarts itself, without anyone controlling the service, when
 
 On Linux the process replaces itself and keeps its PID, so systemd sees no restart. On Windows the service stops with exit code 3 and the SCM starts it again.
 
-A restart ends admin sessions and interrupts running DIMSE associations and HTTP requests. Senders that retry, as most modalities and PACS do, deliver after the restart. Schedule certificate renewals for quiet hours if interruptions matter.
+Before it restarts, the DIMSE listener stops taking new associations and waits for the open ones to end: an association that is transferring finishes, and one that has gone silent ends at `[frontend.scp] idle_timeout_secs` (300 s by default). Then it waits for pipeline work those associations started: `on_association_closed` hooks, and instances any hook emitted that are not yet stored. The log says how many associations, and how much pipeline work, it is still waiting for every 10 seconds. With `[frontend.scp] shutdown_wait_limit = true` (the default), associations still open after `shutdown_wait_limit_secs` (900 s by default) are closed, and the stop or restart goes ahead; the log says how many were closed. Their senders see the association drop and resend. Pipeline work still pending at the limit is dropped: an `on_association_closed` hook still running, and emitted instances not yet stored, are lost, and the log says how much (`pending`). An association that does not end within 5 seconds of being closed is logged and left; a restart replaces the process, and a stop exits at most 5 seconds later without it. With `shutdown_wait_limit = false` it waits as long as they last, so a sender that keeps an association busy can hold a restart, including one for a renewed certificate, indefinitely. While it waits, new connections are refused, and senders retry after the restart.
+
+A restart still ends admin sessions and interrupts running HTTP requests. Senders that retry, as most modalities and PACS do, deliver after the restart.
+
+The same wait applies to a stop. A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it. A service manager may end the wait itself: launchd sends SIGKILL after its exit timeout (20 s by default), and systemd after `TimeoutStopSec`.
 
 ---
 
