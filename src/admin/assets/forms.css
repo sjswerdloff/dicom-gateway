@@ -1,0 +1,462 @@
+/*
+ * DICOM Gateway admin UI: the configuration form, its tabs and the
+ * tables and sub-sections shared with the clients page.
+ *
+ * Linked after style.css: see the order there.
+ */
+
+/* ── Configuration form ──────────────────────────────────────────────────── */
+
+.link {
+  color: var(--accent);
+  text-decoration: none;
+  font-size: 12px;
+}
+.link:hover { text-decoration: underline; }
+/* A link that switches tabs rather than leaving the page. */
+button.link {
+  font: inherit;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.note {
+  margin: -4px 0 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fields-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
+  gap: 12px 20px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.field label {
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.field input[type="text"],
+.field input[type="password"],
+.field textarea,
+.field select {
+  font: inherit;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 5px 8px;
+  width: 100%;
+  min-width: 0;
+}
+
+.field input[type="checkbox"] {
+  align-self: flex-start;
+  width: 16px;
+  height: 16px;
+  margin: 4px 0;
+}
+
+.field input:disabled, .field select:disabled { opacity: 0.6; }
+
+.field .hint {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.with-button {
+  display: flex;
+  gap: 6px;
+  min-width: 0;
+}
+
+.probe {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
+.probe-result { font-family: var(--mono); font-size: 12px; }
+.probe-result.ok   { color: var(--ok); }
+.probe-result.bad  { color: var(--error); }
+.probe-result.busy { color: var(--muted); }
+
+.cert-offer {
+  flex-basis: 100%;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+.cert-offer p { margin: 0 0 6px; }
+.cert-offer dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 2px 12px;
+  margin: 0 0 8px;
+}
+.cert-offer dt { color: var(--muted); }
+.cert-offer dd { margin: 0; font-family: var(--mono); overflow-wrap: anywhere; }
+
+.save-bar {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.save-bar .note { margin: 0; }
+
+button.primary {
+  font-weight: 600;
+  color: #fff;
+  background: var(--accent);
+  border-color: var(--accent);
+  padding: 6px 18px;
+}
+
+.banner.ok    { border-color: var(--ok);    color: var(--ok); }
+.banner.error { border-color: var(--error); color: var(--error); }
+.banner.warn { border-color: var(--warn); color: var(--warn); }
+
+.warnings ul { margin: 0; padding-left: 20px; }
+.warnings li { color: var(--warn); font-size: 13px; }
+
+.picker-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.picker-list li { border-bottom: 1px solid var(--border); }
+.picker-list li:last-child { border-bottom: none; }
+
+.picker-list button {
+  width: 100%;
+  text-align: left;
+  border: none;
+  border-radius: 0;
+  background: none;
+  padding: 6px 10px;
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+.picker-list button:hover { background: var(--bg); }
+.picker-list button.dir { font-weight: 600; }
+
+/* ── Tabs ────────────────────────────────────────────────────────────────── */
+
+.tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: -8px;
+}
+
+.tab {
+  font: inherit;
+  font-size: 13px;
+  color: var(--muted);
+  background: none;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 6px 6px 0 0;
+  padding: 7px 14px;
+  margin-bottom: -1px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.tab:hover:not(:disabled) {
+  color: var(--text);
+  background: var(--surface);
+}
+
+.tab.current {
+  color: var(--text);
+  font-weight: 600;
+  background: var(--surface);
+  border-color: var(--border);
+  border-bottom: 1px solid var(--surface);
+}
+
+/* Unavailable, not absent: the tooltip says which mode would bring it back. */
+.tab:disabled {
+  color: var(--muted);
+  opacity: 0.45;
+  cursor: not-allowed;
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+}
+
+/* Only the top level is a tab strip. It sits on the card below it, the open
+   tab merging into it, so there is one bar rather than two competing ones. */
+.top-tabs {
+  gap: 4px;
+  margin-bottom: 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.top-tabs .tab {
+  font-size: 14px;
+  padding: 9px 18px;
+}
+
+.top-tabs .tab.current {
+  font-weight: 700;
+}
+
+/* The group's own area: its sections listed down one side, the open one beside
+   them. Exactly one sub-nav is ever unhidden, so this stays a two-column row. */
+.group-body {
+  display: flex;
+  align-items: stretch;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  /* Square where the open tab meets it; rounded everywhere else. */
+  border-radius: 0 8px 8px 8px;
+  overflow: hidden;
+}
+
+.sub-tabs {
+  flex: 0 0 auto;
+  width: 190px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 10px 8px;
+  border-right: 1px solid var(--border);
+  background: var(--bg);
+}
+
+/* Vertical list items, not tabs: square off the tab shape the base rule gives
+   them and let the label read left-aligned like the navigation it now is. */
+.sub-tabs .tab {
+  font-size: 13px;
+  text-align: left;
+  padding: 7px 10px;
+  margin-bottom: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  white-space: normal;
+}
+
+.sub-tabs .tab.current {
+  background: var(--surface);
+  border-color: var(--border);
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Every section is stacked in the one grid cell, so the area is always as tall
+   as the tallest of them and the Save button below it stays put instead of
+   jumping as sections with different numbers of fields are opened.
+
+   Closed sections are invisible rather than absent: `visibility` still takes
+   them out of the tab order and the accessibility tree, but keeps them in the
+   layout, which is what reserves the height. The `hidden` attribute would not —
+   and their fields must go on being submitted either way. */
+.panels {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+}
+
+.panels > .panel {
+  grid-area: 1 / 1;
+}
+
+.panels > .panel:not(.open) {
+  visibility: hidden;
+}
+
+/* The card is the frame now, so the panel inside it drops its own. */
+.group-body .panel {
+  background: none;
+  border: none;
+  border-radius: 0;
+  padding: 16px 18px;
+}
+
+/* Narrow: the sidebar becomes a scrollable strip above the fields rather than
+   eating half the width. */
+@media (max-width: 760px) {
+  .group-body {
+    display: block;
+    border-radius: 0 0 8px 8px;
+  }
+
+  .sub-tabs {
+    width: auto;
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--border);
+    padding: 8px;
+  }
+
+  .sub-tabs .tab {
+    white-space: nowrap;
+  }
+}
+
+/* ── JWT clients, archive allowed callers ─────────────────────────────────── */
+
+.clients,
+.callers {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.clients h3,
+.callers h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.clients-table td,
+.callers-table td { max-width: none; }
+
+.clients-table input[type="text"],
+.callers-table input[type="text"] {
+  font: inherit;
+  font-size: 12px;
+  font-family: var(--mono);
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 4px 6px;
+  width: 100%;
+}
+
+.clients-table .fingerprint {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.clients-table .row-actions,
+.callers-table .row-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
+  white-space: nowrap;
+}
+
+.clients .add,
+.callers .add { margin-top: 10px; }
+
+/* ── Sub-sections (service switches, archive browser), C-MOVE destinations ─ */
+
+.subsection,
+.move-dests {
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+}
+
+.subsection h3,
+.move-dests h3 {
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.move-dest {
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 10px 12px 12px;
+  margin-top: 10px;
+}
+
+.move-dest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.move-dest-head h4 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: var(--mono);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.move-dests .add { margin-top: 10px; }
+
+/* A pipeline's parameters, as its script declares them. */
+.pipeline-params {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
+}
+
+.pipeline-params h5 {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pipeline-params .banner { margin: 8px 0 0; }
+
+/* A token is shown once; make it unmistakable and easy to select. */
+.banner.token {
+  border: 1px solid var(--ok);
+  border-radius: 6px;
+  padding: 12px 14px;
+  margin: 0 0 4px;
+}
+
+.banner.token p {
+  margin: 0 0 8px;
+  color: var(--ok);
+  font-size: 13px;
+}
+
+.secret {
+  display: block;
+  font-family: var(--mono);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  user-select: all;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 8px 10px;
+}

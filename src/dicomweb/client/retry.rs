@@ -99,7 +99,7 @@ pub(super) async fn post_retrying(
     let mut retries = 0;
     loop {
         let pass = request.pool_wait(gate.admit(payload_len)).await;
-        let req = make(request);
+        let req = traced(make(request), request);
         let sent = request.uploading(req.send()).await;
         drop(pass);
         let pause = match &sent {
@@ -151,9 +151,14 @@ fn is_unanswered(e: &reqwest::Error) -> bool {
     !e.is_timeout() && (e.is_connect() || e.is_request())
 }
 
+/// `req` naming the operation's trace to the server, with `[otel] propagate`.
+pub(super) fn traced(req: RequestBuilder, request: &BackendRequest) -> RequestBuilder {
+    request.trace_headers().into_iter().fold(req, |req, (name, value)| req.header(name, value))
+}
+
 /// One attempt, timed on `request`.
 async fn send_once(req: RequestBuilder, request: &mut BackendRequest) -> reqwest::Result<Response> {
-    match request.attempt(req.send()).await {
+    match request.attempt(traced(req, request).send()).await {
         Ok(resp) => {
             request.responded(resp.status().as_u16());
             Ok(resp)

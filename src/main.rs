@@ -175,7 +175,13 @@ fn main() -> Result<()> {
     let gateway = GatewayState::new(gateway_cfg);
     let unknown_perf_kinds = gateway.perf.configure(&config.performance.exclude);
 
-    init_logging(&config.log, &config_path, use_tui, Arc::clone(&gateway))?;
+    // `attach` is not the instance, and must not log in its name.
+    let log_export = if matches!(cli.command, None | Some(Command::Run)) {
+        telemetry::log_export(&config, &config_path)
+    } else {
+        Ok(None)
+    };
+    init_logging(&config.log, &config_path, use_tui, Arc::clone(&gateway), &log_export)?;
 
     // A typo in what to measure must not keep the gateway from serving.
     for id in unknown_perf_kinds {
@@ -188,6 +194,9 @@ fn main() -> Result<()> {
             error = %format!("{e:#}"),
             "Refusing to start: the configuration is not one the gateway can run"
         );
+        if let Ok(Some(logs)) = log_export {
+            logs.stop(telemetry::STOP_LIMIT);
+        }
         return Err(e);
     }
 
@@ -209,7 +218,7 @@ fn main() -> Result<()> {
             let cert_baseline = cert_watch::Baseline::take(&config, &config_path);
 
             // Also before the runtime: its HTTP client is a blocking one.
-            let telemetry = telemetry::start(&config, &config_path, &gateway);
+            let telemetry = telemetry::start(&config, &config_path, &gateway, log_export);
 
             // Create channels before the runtime so the TUI thread can be
             // joined after block_on returns (guaranteeing terminal cleanup).
@@ -321,12 +330,16 @@ fn main() -> Result<()> {
                 store.checkpoint();
             }
 
+            // A stop that arrived during a restart's drain wins (#23 review).
+            let restart = restart_wanted(&restart_requested, &stop_requested);
+            if restart {
+                info!("Restarting after graceful shutdown");
+            }
+            // Last, so that the lines above are exported too.
             if let Some(telemetry) = telemetry {
                 telemetry.stop(telemetry::STOP_LIMIT);
             }
-
-            if restart_wanted(&restart_requested, &stop_requested) {
-                info!("Restarting after graceful shutdown");
+            if restart {
                 restart_process();
             }
 
@@ -1033,6 +1046,7 @@ pub(crate) fn init_logging(
     config_path: &Path,
     use_tui: bool,
     gateway: Arc<GatewayState>,
+    export: &Result<Option<telemetry::LogExport>>,
 ) -> Result<()> {
     use tracing_subscriber::{fmt::time::ChronoLocal, Registry};
 
@@ -1095,6 +1109,11 @@ pub(crate) fn init_logging(
                 .with_filter(stdout_filter)
                 .boxed(),
         );
+    }
+
+    // A failure is reported by `telemetry::start`.
+    if let Ok(Some(export)) = export {
+        layers.push(export.layer()?);
     }
 
     tracing_subscriber::registry().with(layers).init();

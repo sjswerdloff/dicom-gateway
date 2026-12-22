@@ -101,7 +101,7 @@ All frontends reach the backends only through this trait (`src/backend.rs`). Eve
 
 `Backend` is an enum (`DicomWeb`, `Dimse`, `LocalArchive`, and `Test` under `cfg(test)`) whose arms forward to `src/backend/{dicomweb,dimse,archive}.rs`. `InstanceData` carries the payload as reference-counted `Bytes` plus SOP class/instance UID and transfer syntax. A byte-budgeted readahead (`backend/readahead.rs`) bounds how far a retrieve runs ahead of delivery.
 
-### Push pipeline (`src/push.rs`)
+### Push pipeline (`src/push.rs`, `src/push/dimse.rs`)
 
 `execute_push(backend, scopes, level, delivery, token, meter, on_progress)` drives one `retrieve` per scope and forwards every instance to a `PushDelivery` target. Both targets stream:
 
@@ -110,6 +110,8 @@ All frontends reach the backends only through this trait (`src/backend.rs`). Eve
 | `StowRs` | Each instance is POSTed as soon as it arrives from the retrieve channel |
 | `DimseCStore` | SOP classes for negotiation come from `list_sop_classes` (falling back to the standard storage list). The association opens only once the first instance arrives, so an empty retrieve opens nothing, and up to `associations` parallel C-STORE associations open while instances queue up (`[frontend.scp] cmove_associations`) |
 
+`push/dimse.rs` holds the C-STORE side: the instance stream, the pool of associations and the exchange.
+
 Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve as a failure, while C-MOVE treats it as a success (PS3.4 C.4-2).
 
 ### DIMSE SCP (`src/dimse/scp/`)
@@ -117,12 +119,13 @@ Callers apply their own terminal-status rules: SEND-RS treats an empty retrieve 
 | Module | Role |
 |---|---|
 | `run.rs` | Tokio `TcpListener`; per-peer slot claimed before the A-ASSOCIATE-RQ is read; refusals are recorded; `TCP_NODELAY` |
-| `handler.rs` | Per-connection association handler: a tokio task, each synchronous `dicom-ul` call wrapped in `block_in_place`; idle timeout; slot released before A-RELEASE-RP |
+| `handler.rs` | Accepts a connection: access control, TLS identity, negotiation, refusals at the limit |
+| `association.rs` | Runs the established association in a tokio task, each synchronous `dicom-ul` call wrapped in `block_in_place`: caller list, receive loop, refusal of services not offered, idle timeout; slot released before A-RELEASE-RP. `AssocContext` is what the services share |
 | `pdu.rs` | P-DATA assembly, transcoding to the accepted transfer syntax |
 | `cfind.rs`, `cget.rs`, `cmove.rs`, `cstore.rs`, `echo.rs` | One file per DIMSE service; C-MOVE resolves the destination (`[[move_destinations]]` or `RET<port>`) and calls `execute_push` |
 | `mapping.rs` | Identifier ↔ `FindQuery` mapping |
 
-`run.rs` builds the `PipelineRegistry` at startup and `handler.rs` looks up the pipeline for each association's called AE title (see below).
+`run.rs` builds the `PipelineRegistry` at startup and `association.rs` looks up the pipeline for each association's called AE title (see below).
 
 ### Scripted pipelines (`src/pipeline/`)
 
@@ -192,11 +195,11 @@ graph LR
 
 - **Observe endpoint** (`src/observe/`, client in `src/observe_client/`): unix socket or named pipe, restricted to the owning user (optionally a group), read-only unless `[observe] allow_control`.
 - **Admin UI** (`src/admin/`): in-process axum listener with static assets in `admin/assets/`. Tabs are Overview, Transfers, Associations (DIMSE + HTTP requests), Performance, SOP Classes, Log, TLS and Subscriptions. It also offers a config editor (`config_routes.rs`, `config_page.rs`, `form.rs`) with one card per pipeline whose parameter fields come from the script's `parameters()`, connection tests (`src/probe/`, with trust-on-first-use of a backend CA after a failed handshake), a file browser limited to known directories, and session login with lockout (`auth.rs`, `passwd.rs`).
-- **PerfRecorder** (`src/perf.rs`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
+- **PerfRecorder** (`src/perf.rs`, `src/perf/`): an `OpMeter` follows each request from first byte in to last byte out (receive / backend wait / deliver phases, script time for pipeline hooks, backend request rows, outbound associations) and feeds recent records and per-kind aggregates to the Performance tab.
 
-### Configuration (`src/config.rs`, `src/config_edit/`)
+### Configuration (`src/config.rs`, `src/config/`, `src/config_edit/`)
 
-`Config` is the typed model, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way. `config_edit::new_instance` is the tray's New-instance dialog without the dialog: proposals, checks against the other configurations in the folder (through `config::claimed_listeners`, the same list `validate` checks within one file) and the creation of a new file. `config_edit::onboard` is the Clients page's transaction: it changes a draft and returns the client bundle and the PKI files to write, without HTTP, so it is tested on its own. `src/pki.rs` is the gateway CA (issuing, CSR signing, CRL, PKCS#12).
+`Config` is the typed model, with one file per section in `src/config/`, and `validate` refuses impossible combinations at startup (see [§3](03_context_and_scope.md#supported-frontend--backend-combinations)). `config_edit` holds everything an editor needs on *unparsed* text (drafts, normalisation, warnings, `toml_edit` round-trip), shared by the admin UI form and the tray's certificate dialog so they save the same way. `config_edit::new_instance` is the tray's New-instance dialog without the dialog: proposals, checks against the other configurations in the folder (through `config::claimed_listeners`, the same list `validate` checks within one file) and the creation of a new file. `config_edit::onboard` is the Clients page's transaction: it changes a draft and returns the client bundle and the PKI files to write, without HTTP, so it is tested on its own. `src/pki.rs` is the gateway CA (issuing, CSR signing, CRL, PKCS#12).
 
 ### Service control (`src/service_ctl/`, `src/service.rs`)
 

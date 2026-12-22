@@ -394,6 +394,19 @@ mod tests {
         assert_eq!(dropped.load(Ordering::Relaxed), 0);
     }
 
+    /// The next datagram, or a failure where the test would otherwise wait
+    /// forever: UDP is never resent, and `stop` leaves Application Stop in the
+    /// spool when the sender misses `SEND_DRAIN_TIMEOUT`, as it can on a busy
+    /// machine.
+    async fn next_datagram(udp: &tokio::net::UdpSocket, what: &str) -> String {
+        let mut buf = vec![0u8; 65536];
+        let n = tokio::time::timeout(Duration::from_secs(10), udp.recv(&mut buf))
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not arrive"))
+            .unwrap();
+        String::from_utf8_lossy(&buf[..n]).to_string()
+    }
+
     /// With only `[atna.audit]`, events go to the ARR with no repository,
     /// Application Stop included, and leave nothing spooled.
     #[tokio::test(flavor = "multi_thread")]
@@ -409,13 +422,11 @@ mod tests {
 
         let rt = AuditRuntime::start(&cfg).unwrap().expect("sender configured");
         assert!(rt.log().is_none());
-        let mut buf = vec![0u8; 65536];
-        let n = udp.recv(&mut buf).await.unwrap();
-        let start = String::from_utf8_lossy(&buf[..n]).to_string();
+        let start = next_datagram(&udp, "Application Start").await;
         assert!(start.starts_with("<85>1 ") && start.contains("110120"), "{start}");
         rt.stop().await;
-        let n = udp.recv(&mut buf).await.unwrap();
-        assert!(String::from_utf8_lossy(&buf[..n]).contains("110121"), "Application Stop is sent too");
+        let stop = next_datagram(&udp, "Application Stop").await;
+        assert!(stop.contains("110121"), "Application Stop is sent too");
         assert_eq!(Spool::open(&dir.path().join("spool"), 1 << 20).unwrap().pending(), 0);
     }
 }

@@ -390,7 +390,7 @@ Returns `200 OK` with a JSON status object when the backend is reachable, or `50
 
 ## Monitoring
 
-With an [`[otel]`](03_configuration_reference.md#otel--metrics-export) section the gateway sends its metrics to an OpenTelemetry collector, which passes them on to a monitoring system such as Prometheus with Grafana:
+With an [`[otel]`](03_configuration_reference.md#otel--metrics-traces-and-logs) section the gateway sends its metrics to an OpenTelemetry collector, which passes them on to a monitoring system such as Prometheus with Grafana:
 
 ```toml
 [otel]
@@ -426,6 +426,45 @@ Worth an alert:
 - An instance sends nothing for several intervals.
 
 Counters start at zero after every restart; the usual rate functions allow for that. While the collector is unreachable, exports are not kept: the totals of the next successful one include everything since the start. The log says once when the collector stops taking metrics and once when it takes them again. On shutdown the gateway waits at most 3 seconds for the last export.
+
+### Traces
+
+Metrics show that retrieves are slow; a trace shows where one of them spent its time. With `traces = true` the gateway also sends a trace for a share (`sample_ratio`) of its operations, for a tracing system such as Jaeger or Grafana Tempo:
+
+```toml
+[otel]
+endpoint = "http://collector.example.org:4318"
+traces = true
+sample_ratio = 0.1
+```
+
+| Span | Name | Shows |
+|---|---|---|
+| The operation | Its id, e.g. `c_move`, `wado_study` | Outcome, status, instances, bytes and the time per phase. With an archive, also the time in the database and the files |
+| ↳ Each request to a DICOMweb or DIMSE backend | `qido`, `wado`, `stow`, … | Outcome, status, retries, bytes, and when it was sent and answered (`sent`, `answered`, in seconds since it was queued) |
+| ↳ Each association to a C-MOVE or SEND-RS destination | `destination_association` | Outcome, setup time, instances, bytes |
+| A background task | `fhir_push`, `fhir_notification`, `pipeline_store` | Outcome; for a pipeline also the instances and the association that led to it |
+
+The attributes start with `dicom_gateway.`, except `http.response.status_code`; times are in seconds. `dicom_gateway.association.id` is the number on the Associations tab. Like the metrics, traces hold no patient data, UIDs, addresses or error texts; for those, look in the log at the time of the span.
+
+Two gateways in a row, or a gateway and another system that understands `traceparent`, appear in one trace when each has `propagate = true`. DICOM associations cannot carry a trace: it ends at a DIMSE peer.
+
+To keep every failed operation rather than a random share, set `sample_ratio = 1` and let the collector choose (tail sampling). Unlike the metrics, traces that finish while the collector is unreachable are lost.
+
+### Sending the log
+
+If the collector can read the gateway's log files, let it do so (its `filelog` receiver): nothing needs to change here, and lines written while the collector was away are picked up later. Where it cannot, the gateway can send its log itself:
+
+```toml
+[otel]
+endpoint = "http://collector.example.org:4318"
+logs = true
+log_level = "warn"
+```
+
+`log_level` applies to what is sent only; `[log] level` still decides what goes to the file and the console. The lines carry the same `service.instance.id` as the metrics, and the reason why a gateway refused to start is sent too, unless the file could not be read at all. Lines about the sending itself, from the HTTP and TLS libraries, are left out.
+
+Unlike metrics and traces, log lines name peers, AE titles, UIDs and files, and more of them the lower the level. Search values are left out as in the log file. What a pipeline script prints is logged at `info`, so it is sent only from that level down; a script must not print patient data. Use `https` beyond the local network. Lines written while the collector is unreachable are not sent later, so keep the log file as well.
 
 ---
 
