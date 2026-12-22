@@ -241,6 +241,9 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
     if let Some(telemetry) = telemetry {
         telemetry.stop(crate::telemetry::STOP_LIMIT);
     }
+    // Before reporting Stopped: a handler left running past the shutdown wait
+    // limit would otherwise hold the runtime's Drop, and the stop, forever (#27).
+    crate::shut_down_runtime(rt);
 
     let exit_code = match result {
         // A clean stop the SCM should undo: the failure actions (with the

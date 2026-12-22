@@ -52,6 +52,9 @@ pub struct ScpEdit {
     /// Empty string = key absent, i.e. derive a quarter of `max_assoc`; `0` disables the cap.
     pub max_assoc_per_peer: String,
     pub idle_timeout_secs: String,
+    /// `shutdown_wait_limit`: close associations still open after the limit.
+    pub shutdown_wait_limit: bool,
+    pub shutdown_wait_limit_secs: String,
     /// One UID per line (commas and spaces also separate); empty = key absent.
     pub extra_sop_classes: String,
     pub accept_unknown_sop_classes: bool,
@@ -643,6 +646,8 @@ impl ConfigDraft {
         self.scp.max_assoc_per_peer = cfg.frontend.scp.max_associations_per_peer
             .map(|n| n.to_string()).unwrap_or_default();
         self.scp.idle_timeout_secs = cfg.frontend.scp.idle_timeout_secs.to_string();
+        self.scp.shutdown_wait_limit = cfg.frontend.scp.shutdown_wait_limit;
+        self.scp.shutdown_wait_limit_secs = cfg.frontend.scp.shutdown_wait_limit_secs.to_string();
         self.scp.extra_sop_classes = cfg.frontend.scp.extra_sop_classes.join("\n");
         self.scp.accept_unknown_sop_classes = cfg.frontend.scp.accept_unknown_sop_classes;
         self.scp.cmove_associations = cfg.frontend.scp.cmove_associations.to_string();
@@ -988,6 +993,11 @@ impl ConfigDraft {
                 set_optional_int(st, "max_associations_per_peer", &self.scp.max_assoc_per_peer);
                 if let Ok(p) = self.scp.idle_timeout_secs.trim().parse::<i64>() {
                     set_value(st, "idle_timeout_secs", p);
+                }
+                // Both written, on or off, so the saved file shows the choice.
+                set_value(st, "shutdown_wait_limit", self.scp.shutdown_wait_limit);
+                if let Ok(n) = self.scp.shutdown_wait_limit_secs.trim().parse::<i64>() {
+                    set_value(st, "shutdown_wait_limit_secs", n);
                 }
                 set_uid_list(st, "extra_sop_classes", &self.scp.extra_sop_classes);
                 // Omitted when off, so existing configs stay untouched.
@@ -2114,6 +2124,28 @@ note = "keep me"
         let reread = draft_of(&out);
         assert!(!reread.dw_backend.cache.retrieve_cache);
         assert_eq!(reread.dw_backend.cache.retrieve_cache_max_bytes, "1000");
+    }
+
+    /// Saved on or off, both keys are written, so the file states the choice.
+    #[test]
+    fn the_shutdown_wait_limit_is_written_on_and_off_and_read_back() {
+        let mut draft = draft_of(SAMPLE);
+        assert!(draft.scp.shutdown_wait_limit, "defaults on");
+        assert_eq!(draft.scp.shutdown_wait_limit_secs, "900");
+        let out = written(&mut draft, SAMPLE);
+        assert!(out.contains("shutdown_wait_limit = true"), "{out}");
+        assert!(out.contains("shutdown_wait_limit_secs = 900"), "{out}");
+
+        draft.scp.shutdown_wait_limit = false;
+        draft.scp.shutdown_wait_limit_secs = "60".to_string();
+        let out = written(&mut draft, &out);
+        assert!(out.contains("shutdown_wait_limit = false"), "{out}");
+        let parsed: Config = toml::from_str(&out).unwrap();
+        assert_eq!(parsed.frontend.scp.shutdown_wait_limit(), None);
+        assert_eq!(parsed.frontend.scp.shutdown_wait_limit_secs, 60);
+        let reread = draft_of(&out);
+        assert!(!reread.scp.shutdown_wait_limit);
+        assert_eq!(reread.scp.shutdown_wait_limit_secs, "60");
     }
 
     #[test]
