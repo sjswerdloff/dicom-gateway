@@ -777,6 +777,7 @@ mod tests {
         let config = test_cfg(format!("http://{addr}"), None);
         let wado = WadoClient::new(&config);
         let meter = OpMeter::start();
+        let requested = std::time::Instant::now();
         let mut rx = meter.backend(wado.retrieve_series("S1", "SE1", None)).await.unwrap();
         // From the head's flush until the client is ready to read the body: the late
         // wake, then parsing the head and starting the reader. That part of the body
@@ -794,9 +795,16 @@ mod tests {
             "slow body is download: {} µs, of a {body_delay} µs body delay with {before_body} µs before reading began",
             dw.download_us
         );
-        // The server phase ends with the head, before the delay. Charging the delay to
-        // the server would bring the whole of it.
-        assert!(dw.server_us < body_delay, "server {} vs the {body_delay} µs body delay", dw.server_us);
+        // The server phase is the request until the head's flush, then the late wake: at
+        // most `before_body` after the flush. Charging the body wait to the server adds
+        // it on top, which shows whenever the wake is shorter than the delay. A wake as
+        // long as the delay leaves this run unable to tell the two apart (#36 review).
+        let to_flush = micros(flushed_at.saturating_duration_since(requested));
+        assert!(
+            dw.server_us <= to_flush + before_body + SLACK_US,
+            "server {} µs vs {to_flush} µs to the head's flush and {before_body} µs after it",
+            dw.server_us
+        );
         assert_eq!(rows.rows[0].path, "/studies/S1/series/SE1");
         assert_eq!(rows.rows[0].outcome, "ok");
 
