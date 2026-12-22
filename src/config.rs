@@ -837,7 +837,7 @@ pub struct ScpConfig {
     #[serde(default)]
     pub max_associations_per_peer: Option<usize>,
     /// Tear down an association after this many seconds without any inbound
-    /// data. Guards the association slot against peers that connect and go
+    /// data, or with a write to the peer making no progress (it stopped reading). Guards the association slot against peers that connect and go
     /// silent — the slot is held for the association's whole lifetime, so an
     /// idle association is an indefinitely leaked slot. `0` disables the
     /// timeout. Default: 300.
