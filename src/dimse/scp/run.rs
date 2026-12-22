@@ -158,8 +158,11 @@ async fn serve(
                         // interrupts an active transfer — but it does reclaim the
                         // association slot from a peer that connects and goes
                         // silent, or that never sends A-ASSOCIATE-RQ at all.
+                        // The same bound on writes, for a peer that stops reading
+                        // (an A-ASSOCIATE-RJ to a refused caller included, #24).
                         if let Some(idle) = idle_timeout
-                            && let Err(e) = std_stream.set_read_timeout(Some(idle)) {
+                            && let Err(e) = std_stream.set_read_timeout(Some(idle))
+                                .and_then(|()| std_stream.set_write_timeout(Some(idle))) {
                                 warn!(peer = %peer_addr, error = %e,
                                       "Failed to set association idle timeout");
                             }

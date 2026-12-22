@@ -401,9 +401,11 @@ mod tests {
         let status = SenderStatus::default();
         conn.send(&[b"<85>1 one", b"<85>1 two", &vec![b'x'; UDP_MAX + 1]], &status).await.unwrap();
         let mut buf = [0u8; 128];
-        let n = receiver.recv(&mut buf).await.unwrap();
+        // Bounded: a lost datagram is never resent and would hang the test.
+        let step = Duration::from_secs(10);
+        let n = tokio::time::timeout(step, receiver.recv(&mut buf)).await.expect("first datagram").unwrap();
         assert_eq!(&buf[..n], b"<85>1 one");
-        let n = receiver.recv(&mut buf).await.unwrap();
+        let n = tokio::time::timeout(step, receiver.recv(&mut buf)).await.expect("second datagram").unwrap();
         assert_eq!(&buf[..n], b"<85>1 two");
         assert_eq!(status.oversized.load(Ordering::Relaxed), 1);
     }

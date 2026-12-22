@@ -232,7 +232,7 @@ fn toml_value(v: &toml::Value) -> Dynamic {
 pub struct Ctx {
     shared: Arc<Shared>,
     /// `None` in `on_settled`, which belongs to no association.
-    assoc_id: Option<u64>,
+    pub(super) assoc_id: Option<u64>,
     calling_aet: String,
     can_emit: bool,
     emitted: Arc<Mutex<Vec<Dataset>>>,

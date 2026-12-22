@@ -45,7 +45,7 @@ Used when `frontend.mode = "dimse"` or `"both"`.
 | `max_pdu_length` | integer | `262144` | Maximum PDU size in bytes |
 | `max_associations` | integer | `10` | Maximum concurrent associations |
 | `max_associations_per_peer` | integer | elastic | Maximum concurrent associations from a single source IP, so one busy caller cannot consume every slot. Omitted (the default) shares the pool: `max_associations` divided by the number of peers currently connected, so a lone caller may use all of it and gives ground only when another peer appears. A number sets a fixed ceiling instead; `0` disables the cap. A fixed ceiling is rarely what you want — DICOM viewers routinely open one association per image and fan out a whole series at once. |
-| `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data. Only counts time spent waiting for the peer, so active transfers are never cut off. `0` disables the timeout. |
+| `idle_timeout_secs` | integer | `300` | Close an association after this long with no inbound data, or when a write to the peer makes no progress for this long (a peer that stopped reading). Only counts time spent waiting on the peer, so active transfers, however slow, are never cut off. `0` disables the timeout. |
 | `shutdown_wait_limit` | boolean | `true` | On a stop or restart (a configuration save, a renewed certificate) the SCP stops accepting and lets open associations finish. `true`: associations still open after `shutdown_wait_limit_secs` are closed and the stop or restart goes ahead. `false`: it waits as long as they last, so a peer that never goes idle can hold a restart indefinitely. |
 | `shutdown_wait_limit_secs` | integer | `900` | The limit for `shutdown_wait_limit`, covering the wait for associations and for pipeline work together. Pipeline work still pending at the limit (a close hook running, emitted instances not yet stored) is dropped. `0` closes open associations at once. |
 | `extra_sop_classes` | array of strings | `[]` | Abstract syntaxes to accept on top of the built-in Storage, Query/Retrieve and Verification SOP Classes — typically private (vendor) storage SOP Class UIDs. The accepted set also limits what a C-GET requester can retrieve: an instance whose class the gateway refused on that association fails as a sub-operation. |
@@ -473,20 +473,25 @@ Sends every record to a remote ARR (ITI-20) as syslog. Messages are spooled on d
 | `spool_dir` | path | `audit/<instance>-spool` | Where messages wait until the ARR has them |
 | `spool_max_bytes` | integer | `104857600` (100 MiB) | Beyond this, new messages are not spooled; the loss is recorded as a Security Alert |
 
-## `[otel]` — Metrics export
+## `[otel]` — Metrics, traces and logs
 
-Sends the gateway's metrics to an OpenTelemetry collector, over OTLP/HTTP with protobuf. Without this section nothing is sent. What is exported, and how to use it, is in [Monitoring](06_operations.md#monitoring).
+Sends the gateway's metrics, and its traces and log if you want them, to an OpenTelemetry collector, over OTLP/HTTP with protobuf. Without this section nothing is sent. What is exported, and how to use it, is in [Monitoring](06_operations.md#monitoring).
 
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `enabled` | bool | `true` | `false` keeps the settings but sends nothing |
-| `endpoint` | string | — | Base address of the collector, e.g. `"https://collector.example.org:4318"`; `/v1/metrics` is appended. Required |
+| `endpoint` | string | — | Base address of the collector, e.g. `"https://collector.example.org:4318"`; `/v1/metrics`, `/v1/traces` and `/v1/logs` are appended. Required |
 | `headers` | table | `{}` | Sent with every export, typically a token: `{ Authorization = "Bearer ..." }`. A secret |
 | `tls_ca_cert` | path | OS trust store | CA, or the collector's own certificate, to trust |
-| `interval_secs` | integer | `60` | Time between two exports |
-| `peer_label` | bool | `false` | Label DIMSE operations with the calling AE title. Every AE title adds time series, and any caller can invent one: leave it off on an instance open to unknown callers |
+| `interval_secs` | integer | `60` | Time between two exports of the metrics. Traces and log lines are sent within seconds |
+| `peer_label` | bool | `false` | Label DIMSE operations with the calling AE title. Every AE title adds time series, and any caller can invent one: leave it off on an instance open to unknown callers. Also names the caller in its traces |
+| `traces` | bool | `false` | Also send [traces](06_operations.md#traces) of operations and background tasks |
+| `sample_ratio` | number | `0.1` | Share of them that is traced, from `0` to `1`. Decided when one starts, so it cannot pick out the failed ones |
+| `propagate` | bool | `false` | Continue the trace an HTTP client names in a `traceparent` header, and send that header to the DICOMweb backend. A client can then have its requests traced whatever `sample_ratio` says, and the backend receives your trace IDs: leave it off on an instance open to unknown clients or with another party's backend |
+| `logs` | bool | `false` | Also send the [log](06_operations.md#sending-the-log). Its lines name peers, AE titles, UIDs and files |
+| `log_level` | string | `"warn"` | What of the log is sent, written like [`[log] level`](#log--logging) and independent of it and of `RUST_LOG` |
 
-A wrong value here is logged as an error, and the gateway runs without metrics. The section can only be edited in a text editor; saving from the browser leaves it as it is.
+A wrong value here is logged as an error, and the gateway runs without any of the three. The section can only be edited in a text editor; saving from the browser leaves it as it is.
 
 The exporter also reads the standard `OTEL_*` environment variables. `OTEL_EXPORTER_OTLP_HEADERS` adds to `headers` and wins for the same name, which keeps a token out of the file. `OTEL_RESOURCE_ATTRIBUTES` adds attributes of your own, e.g. `deployment.environment.name=test`. The keys above win over the variables for the endpoint and the interval.
 

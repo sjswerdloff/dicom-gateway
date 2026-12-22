@@ -16,12 +16,17 @@
 //! runs the probe buttons and the path picker. A form that needs a framework to
 //! display a text input would be a strange thing to ship to a hospital network.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
 use dicom_gateway::config_edit::ConfigDraft;
 
 use super::form::{self, sections, Field, Group, Kind, Section};
+
+mod pipelines;
+
+use pipelines::render_pipelines;
 
 /// Section keys this module dispatches on.
 ///
@@ -95,6 +100,72 @@ pub fn render(
     let PageContext { config_path, name, csrf, user, read_only } = *page_ctx;
     let mut body = String::with_capacity(16 * 1024);
 
+    render_topbar(&mut body, name, config_path, user);
+    if let Some(banner) = banner {
+        render_banner(&mut body, banner);
+    }
+    render_warnings(&mut body, warnings, read_only);
+
+    let values = form::values(draft);
+    let all = sections(draft);
+    let tabs = tabs(&all, &values);
+    let active = active_tab_key(&tabs, active_tab);
+    let active_group = tabs
+        .iter()
+        .find(|t| t.key == active)
+        .map(|t| t.group)
+        .unwrap_or(Group::Frontend);
+
+    let _ = write!(
+        body,
+        r#"<form method="post" action="config" id="config-form">
+        <input type="hidden" name="csrf" value="{csrf}">
+        <input type="hidden" name="tab" id="active-tab" value="{active}">"#,
+        csrf = escape(csrf),
+        active = escape(&active)
+    );
+
+    render_group_tabs(&mut body, &tabs, active_group);
+
+    // One card per group, holding its sub-tabs down the side and the open
+    // panel beside them. Two stacked tab strips read as two competing bars;
+    // nesting the second inside the area it controls makes the hierarchy plain
+    // without a second row of chrome.
+    body.push_str(r#"<div class="group-body">"#);
+    render_sub_tabs(&mut body, &tabs, &active, active_group);
+    body.push_str(r#"<div class="panels">"#);
+
+    // ── Panels ──────────────────────────────────────────────────────────────
+    //
+    // Every panel stays in the document whether or not its tab is open. The
+    // fields inside are still submitted, so moving between modes never discards
+    // what was configured for the one being left.
+    for section in &all {
+        render_panel(&mut body, section, draft, page_ctx, &values, &active);
+    }
+
+    body.push_str("</div></div>");
+
+    if !read_only {
+        body.push_str(
+            r#"<div class="save-bar">
+            <button type="submit" class="primary">Save</button>
+            <span class="note">Saving rewrites the file and the instance restarts itself,
+            which signs you out. This page waits for it and reconnects.</span>
+            </div>"#,
+        );
+    }
+
+    body.push_str("</form></main>");
+    render_dialogs(&mut body);
+    body.push_str(r#"<script src="assets/config.js"></script>"#);
+
+    let instance = crate::config::instance_name(config_path);
+    page(&body, name.unwrap_or(&instance))
+}
+
+/// The bar across the top: what is being edited, and the way out.
+fn render_topbar(body: &mut String, name: Option<&str>, config_path: &Path, user: &str) {
     let _ = write!(
         body,
         r#"<header class="topbar">
@@ -118,31 +189,34 @@ pub fn render(
             )
         }
     );
+}
 
-    if let Some(banner) = banner {
-        // A freshly issued token is the one thing on this page the operator has
-        // to copy exactly, so it gets its own line in a monospaced block rather
-        // than being run together with the sentence explaining it.
-        match banner.text.split_once('\n') {
-            Some((explanation, secret)) if banner.kind == "token" => {
-                let _ = write!(
-                    body,
-                    r#"<div class="banner token"><p>{explanation}</p><code class="secret">{secret}</code></div>"#,
-                    explanation = escape(explanation),
-                    secret = escape(secret)
-                );
-            }
-            _ => {
-                let _ = write!(
-                    body,
-                    r#"<p class="banner {kind}">{text}</p>"#,
-                    kind = banner.kind,
-                    text = escape(&banner.text)
-                );
-            }
+fn render_banner(body: &mut String, banner: &Banner) {
+    // A freshly issued token is the one thing on this page the operator has
+    // to copy exactly, so it gets its own line in a monospaced block rather
+    // than being run together with the sentence explaining it.
+    match banner.text.split_once('\n') {
+        Some((explanation, secret)) if banner.kind == "token" => {
+            let _ = write!(
+                body,
+                r#"<div class="banner token"><p>{explanation}</p><code class="secret">{secret}</code></div>"#,
+                explanation = escape(explanation),
+                secret = escape(secret)
+            );
+        }
+        _ => {
+            let _ = write!(
+                body,
+                r#"<p class="banner {kind}">{text}</p>"#,
+                kind = banner.kind,
+                text = escape(&banner.text)
+            );
         }
     }
+}
 
+/// What the configuration gets wrong, and whether the form can be saved at all.
+fn render_warnings(body: &mut String, warnings: &[String], read_only: bool) {
     if !warnings.is_empty() {
         body.push_str(r#"<div class="panel warnings"><h2>Warnings</h2><ul>"#);
         for warning in warnings {
@@ -157,13 +231,12 @@ pub fn render(
             <code>[admin] allow_config_write = false</code>, so the form is read-only.</p>"#,
         );
     }
+}
 
-    let values = form::values(draft);
-    let all = sections(draft);
-
-    // Every tab, in bar order, as (key, group, title, rule, reason, available).
-    let available = |section: &Section| form::holds(section.when, &values);
-    let tabs: Vec<Tab> = all
+/// Every tab, in bar order.
+fn tabs(all: &[Section], values: &HashMap<String, String>) -> Vec<Tab> {
+    let available = |section: &Section| form::holds(section.when, values);
+    all
         .iter()
         .map(|s| Tab {
             key: s.key,
@@ -173,37 +246,28 @@ pub fn render(
             reason: s.reason,
             enabled: available(s),
         })
-        .collect();
+        .collect()
+}
 
-    // The tab to open: the one the operator was last on, when it is still
-    // available, otherwise the first that is.
-    let active = active_tab
+/// The tab to open: the one the operator was last on, when it is still
+/// available, otherwise the first that is.
+fn active_tab_key(tabs: &[Tab], active_tab: Option<&str>) -> String {
+    active_tab
         .filter(|wanted| tabs.iter().any(|t| t.key == *wanted && t.enabled))
         .map(str::to_string)
         .or_else(|| tabs.iter().find(|t| t.enabled).map(|t| t.key.to_string()))
-        .unwrap_or_default();
-    let active_group = tabs
-        .iter()
-        .find(|t| t.key == active)
-        .map(|t| t.group)
-        .unwrap_or(Group::Frontend);
+        .unwrap_or_default()
+}
 
-    let _ = write!(
-        body,
-        r#"<form method="post" action="config" id="config-form">
-        <input type="hidden" name="csrf" value="{csrf}">
-        <input type="hidden" name="tab" id="active-tab" value="{active}">"#,
-        csrf = escape(csrf),
-        active = escape(&active)
-    );
+// ── Tab bars ────────────────────────────────────────────────────────────────
+//
+// Two levels: the halves of a gateway on top, their settings underneath.
+// A tab that does not apply is shown disabled with its reason as the
+// tooltip, rather than removed: an operator looking for the archive
+// settings should learn that they are a backend mode away, not be left
+// wondering where the section went.
 
-    // ── Tab bars ────────────────────────────────────────────────────────────
-    //
-    // Two levels: the halves of a gateway on top, their settings underneath.
-    // A tab that does not apply is shown disabled with its reason as the
-    // tooltip, rather than removed: an operator looking for the archive
-    // settings should learn that they are a backend mode away, not be left
-    // wondering where the section went.
+fn render_group_tabs(body: &mut String, tabs: &[Tab], active_group: Group) {
     body.push_str(r#"<nav class="tabs top-tabs" role="tablist">"#);
     for group in Group::ALL {
         // A group is only dead if nothing inside it can be opened. In practice
@@ -222,12 +286,9 @@ pub fn render(
         );
     }
     body.push_str("</nav>");
+}
 
-    // One card per group, holding its sub-tabs down the side and the open
-    // panel beside them. Two stacked tab strips read as two competing bars;
-    // nesting the second inside the area it controls makes the hierarchy plain
-    // without a second row of chrome.
-    body.push_str(r#"<div class="group-body">"#);
+fn render_sub_tabs(body: &mut String, tabs: &[Tab], active: &str, active_group: Group) {
     for group in Group::ALL {
         let _ = write!(
             body,
@@ -258,74 +319,67 @@ pub fn render(
         }
         body.push_str("</nav>");
     }
-    body.push_str(r#"<div class="panels">"#);
+}
 
-    // ── Panels ──────────────────────────────────────────────────────────────
-    //
-    // Every panel stays in the document whether or not its tab is open. The
-    // fields inside are still submitted, so moving between modes never discards
-    // what was configured for the one being left.
-    for section in &all {
-        // The heading names the group as well as the tab: "Mode" alone, read
-        // from a printed page or a screenshot, says nothing about which half of
-        // the gateway it configures. Titles that already carry the group name
-        // are left alone — "Frontend · DIMSE Frontend" says it twice.
-        let heading = if section.title.contains(section.group.title()) {
-            section.title.to_string()
-        } else {
-            format!("{} · {}", section.group.title(), section.title)
-        };
-        // Open/closed is a class, not the `hidden` attribute: the panels are
-        // stacked in one grid cell so the area keeps the height of the tallest,
-        // and `hidden` would take the closed ones out of the layout entirely.
-        let _ = write!(
-            body,
-            r#"<section class="panel{open}" role="tabpanel" data-panel="{key}" data-group="{group}"><h2>{heading}</h2>"#,
-            key = escape(section.key),
-            group = section.group.key(),
-            heading = escape(&heading),
-            open = if section.key == active { " open" } else { "" }
-        );
-        if !section.note.is_empty() {
-            let _ = write!(body, r#"<p class="note">{}</p>"#, section.note);
-        }
-        body.push_str(r#"<div class="fields-grid">"#);
-        for field in &section.fields {
-            render_field(&mut body, field, read_only, &values);
-        }
-        body.push_str("</div>");
-        if let Some(subsection) = &section.subsection {
-            render_subsection(&mut body, subsection, read_only, &values);
-        }
-        if section.key == AUTH_KEY {
-            render_clients(&mut body, draft, read_only);
-        }
-        if section.key == DIMSE_FRONTEND_KEY {
-            render_move_destinations(&mut body, draft, read_only);
-        }
-        if section.key == ARCHIVE_KEY {
-            render_allowed_callers(&mut body, draft, read_only);
-        }
-        if section.key == form::PIPELINES_KEY {
-            render_pipelines(&mut body, draft, read_only, config_path);
-        }
-        render_probe(&mut body, section.key, read_only);
-        body.push_str("</section>");
+/// One sub-tab's panel: its fields, then whatever the section adds below them.
+fn render_panel(
+    body: &mut String,
+    section: &Section,
+    draft: &ConfigDraft,
+    page_ctx: &PageContext,
+    values: &HashMap<String, String>,
+    active: &str,
+) {
+    let read_only = page_ctx.read_only;
+    // The heading names the group as well as the tab: "Mode" alone, read
+    // from a printed page or a screenshot, says nothing about which half of
+    // the gateway it configures. Titles that already carry the group name
+    // are left alone — "Frontend · DIMSE Frontend" says it twice.
+    let heading = if section.title.contains(section.group.title()) {
+        section.title.to_string()
+    } else {
+        format!("{} · {}", section.group.title(), section.title)
+    };
+    // Open/closed is a class, not the `hidden` attribute: the panels are
+    // stacked in one grid cell so the area keeps the height of the tallest,
+    // and `hidden` would take the closed ones out of the layout entirely.
+    let _ = write!(
+        body,
+        r#"<section class="panel{open}" role="tabpanel" data-panel="{key}" data-group="{group}"><h2>{heading}</h2>"#,
+        key = escape(section.key),
+        group = section.group.key(),
+        heading = escape(&heading),
+        open = if section.key == active { " open" } else { "" }
+    );
+    if !section.note.is_empty() {
+        let _ = write!(body, r#"<p class="note">{}</p>"#, section.note);
     }
-
-    body.push_str("</div></div>");
-
-    if !read_only {
-        body.push_str(
-            r#"<div class="save-bar">
-            <button type="submit" class="primary">Save</button>
-            <span class="note">Saving rewrites the file and the instance restarts itself,
-            which signs you out. This page waits for it and reconnects.</span>
-            </div>"#,
-        );
+    body.push_str(r#"<div class="fields-grid">"#);
+    for field in &section.fields {
+        render_field(body, field, read_only, values);
     }
+    body.push_str("</div>");
+    if let Some(subsection) = &section.subsection {
+        render_subsection(body, subsection, read_only, values);
+    }
+    if section.key == AUTH_KEY {
+        render_clients(body, draft, read_only);
+    }
+    if section.key == DIMSE_FRONTEND_KEY {
+        render_move_destinations(body, draft, read_only);
+    }
+    if section.key == ARCHIVE_KEY {
+        render_allowed_callers(body, draft, read_only);
+    }
+    if section.key == form::PIPELINES_KEY {
+        render_pipelines(body, draft, read_only, page_ctx.config_path);
+    }
+    render_probe(body, section.key, read_only);
+    body.push_str("</section>");
+}
 
-    body.push_str("</form></main>");
+/// The file picker, and what the page raises over itself after a save.
+fn render_dialogs(body: &mut String) {
     body.push_str(r#"<div class="modal" id="picker" hidden><div class="modal-box">
         <h3>Choose a file</h3>
         <p class="note" id="picker-path"></p>
@@ -343,10 +397,6 @@ pub fn render(
         <div class="restart-bar"></div>
         <button type="button" id="restart-now" hidden>Reload now</button>
     </div></div>"#);
-    body.push_str(r#"<script src="assets/config.js"></script>"#);
-
-    let instance = crate::config::instance_name(config_path);
-    page(&body, name.unwrap_or(&instance))
 }
 
 fn render_field(
@@ -583,209 +633,6 @@ fn render_move_destinations(body: &mut String, draft: &ConfigDraft, read_only: b
     );
 }
 
-/// The pipelines: one card per entry, plus add and remove.
-///
-/// A card's parameters are rendered from what its script declares, so the
-/// page compiles each script it shows. Choosing another script (or folder)
-/// re-renders the form from the values on screen — the "Load parameters"
-/// button, which the page also presses when the script field changes.
-fn render_pipelines(body: &mut String, draft: &ConfigDraft, read_only: bool, config_path: &Path) {
-    use crate::pipeline::params::{to_form, ParamKind};
-
-    let disabled = if read_only { " disabled" } else { "" };
-    let prefix = form::PIPELINE_PREFIX;
-    let base = config_path.parent().unwrap_or(Path::new("."));
-    let resolve = |p: &str| {
-        let p = Path::new(p.trim());
-        if p.is_absolute() { p.to_path_buf() } else { base.join(p) }
-    };
-
-    let _ = write!(
-        body,
-        r#"<div class="move-dests pipelines">
-        <p class="note">Senders choose a pipeline by calling its AE title. The script's
-        <code>parameters()</code> decide the fields below; see the manual's Pipelines chapter.</p>
-        <input type="hidden" name="{marker}" value="1">"#,
-        marker = form::list_marker(prefix)
-    );
-    if draft.pipelines.is_empty() {
-        body.push_str(r#"<p class="note">No pipelines yet.</p>"#);
-    }
-
-    for (row, pipeline) in draft.pipelines.iter().enumerate() {
-        let name = |field: &str| format!("{prefix}.{row}.{field}");
-        let reload = format!("pipeline-reload-{row}");
-        let files_dir = (!pipeline.files.trim().is_empty()).then(|| resolve(&pipeline.files));
-        let _ = write!(
-            body,
-            r#"<div class="move-dest pipeline"><div class="move-dest-head"><h4>{title}</h4>
-            <button type="submit" name="action" value="remove-pipeline:{row}"{disabled}>Remove</button></div>
-            <div class="fields-grid">"#,
-            title = if pipeline.ae_title.trim().is_empty() {
-                format!("Pipeline {}", row + 1)
-            } else {
-                escape(pipeline.ae_title.trim())
-            }
-        );
-        for (field, label, value, browse, hint) in [
-            ("ae_title", "AE title", &pipeline.ae_title, false, "the called AE title senders use"),
-            ("script", "Script", &pipeline.script, true, "a .rhai file"),
-            ("files", "Files folder", &pipeline.files, true, "optional: the only folder the script may load() from"),
-        ] {
-            let id = format!("f-{}", name(field));
-            let reload_attr = if browse { format!(r#" data-reload="{reload}""#) } else { String::new() };
-            let input = format!(
-                r#"<input type="text" id="{id}" name="{n}" value="{v}"{reload_attr}{disabled}>"#,
-                n = escape(&name(field)),
-                v = escape(value)
-            );
-            let input = if browse {
-                // The files folder is a folder: its picker offers folders.
-                let pick = if field == "files" { r#" data-pick="dir""# } else { "" };
-                format!(r#"<span class="with-button">{input}<button type="button" class="browse" data-for="{id}"{pick}{disabled}>Browse</button></span>"#)
-            } else {
-                input
-            };
-            let _ = write!(
-                body,
-                r#"<div class="field"><label for="{id}">{label}</label>{input}<span class="hint">{hint}</span></div>"#,
-                hint = escape(hint)
-            );
-        }
-        body.push_str("</div>");
-        let _ = write!(
-            body,
-            r#"<div class="pipeline-params"><h5>Parameters
-            <button type="submit" name="action" value="reload-pipeline:{row}" id="{reload}"{disabled}>Load parameters</button></h5>"#
-        );
-
-        let given = pipeline.params_table();
-        let empty = toml::Table::new();
-        let inspection = (!pipeline.script.trim().is_empty()).then(|| {
-            crate::pipeline::inspect(&resolve(&pipeline.script), files_dir.as_deref(), given.as_ref().unwrap_or(&empty))
-        });
-        let raw_box = |body: &mut String, note: &str| {
-            let id = format!("f-{}", name("params"));
-            let _ = write!(
-                body,
-                r#"<p class="note">{note}</p><div class="field"><label for="{id}">params (TOML)</label>
-                <textarea id="{id}" name="{n}" rows="4" spellcheck="false"{disabled}>{v}</textarea></div>"#,
-                n = escape(&name("params")),
-                v = escape(&pipeline.params)
-            );
-        };
-        match inspection.as_ref().map(|i| &i.declared) {
-            None => raw_box(body, "Choose a script to see the parameters it declares."),
-            Some(Err(e)) => {
-                let _ = write!(body, r#"<p class="banner error">The script does not load: {}</p>"#, escape(e));
-                raw_box(body, "Until it loads, the parameters are edited as text.");
-            }
-            Some(Ok(None)) => raw_box(body, "This script declares no parameters(); they are handed to it as written."),
-            Some(Ok(Some(specs))) => {
-                let _ = write!(
-                    body,
-                    r#"<input type="hidden" name="{}" value="1"><div class="fields-grid">"#,
-                    escape(&name("declared"))
-                );
-                let given = given.as_ref().ok();
-                if specs.is_empty() {
-                    body.push_str(r#"<p class="note">This script takes no parameters.</p>"#);
-                }
-                for spec in specs {
-                    let field = name(&format!("param.{}.{}", spec.kind.name(), spec.name));
-                    let id = format!("f-{field}");
-                    let configured = given.and_then(|g| g.get(&spec.name));
-                    let current = configured.map(to_form).unwrap_or_default();
-                    let default = spec.default.as_ref().map(to_form).unwrap_or_default();
-                    let input = match spec.kind {
-                        ParamKind::Bool => {
-                            let on = configured.or(spec.default.as_ref()).and_then(toml::Value::as_bool).unwrap_or(false);
-                            format!(
-                                r#"<input type="hidden" name="{marker}" value="1"><input type="checkbox" id="{id}" name="{f}"{checked}{disabled}>"#,
-                                marker = escape(&name(&format!("bool.{}", spec.name))),
-                                f = escape(&field),
-                                checked = if on { " checked" } else { "" }
-                            )
-                        }
-                        ParamKind::List | ParamKind::Map => format!(
-                            r#"<textarea id="{id}" name="{f}" rows="3" spellcheck="false" placeholder="{ph}"{disabled}>{v}</textarea>"#,
-                            f = escape(&field),
-                            ph = escape(&default),
-                            v = escape(&current)
-                        ),
-                        ParamKind::File => format!(
-                            r#"<span class="with-button"><input type="text" id="{id}" name="{f}" value="{v}" placeholder="{ph}" data-base="{base}"{disabled}><button type="button" class="browse" data-for="{id}"{disabled}>Browse</button></span>"#,
-                            f = escape(&field),
-                            v = escape(&current),
-                            ph = escape(&default),
-                            base = escape(&files_dir.as_ref().map(|d| d.display().to_string()).unwrap_or_default())
-                        ),
-                        _ => format!(
-                            r#"<input type="text" id="{id}" name="{f}" value="{v}" placeholder="{ph}"{disabled}>"#,
-                            f = escape(&field),
-                            v = escape(&current),
-                            ph = escape(&default)
-                        ),
-                    };
-                    let mut hints: Vec<String> = Vec::new();
-                    if !spec.help.is_empty() {
-                        hints.push(spec.help.clone());
-                    }
-                    match spec.kind {
-                        ParamKind::List => hints.push("one per line".into()),
-                        ParamKind::Map => hints.push("one key = value per line".into()),
-                        ParamKind::File => hints.push("a file in the files folder".into()),
-                        _ => {}
-                    }
-                    if spec.required {
-                        hints.push("required".into());
-                    }
-                    if !default.is_empty() && spec.kind != ParamKind::Bool {
-                        hints.push("empty uses the default".into());
-                    }
-                    let _ = write!(
-                        body,
-                        r#"<div class="field"><label for="{id}">{label}</label>{input}<span class="hint">{hint}</span></div>"#,
-                        label = escape(&spec.label),
-                        hint = escape(&hints.join("; "))
-                    );
-                }
-                body.push_str("</div>");
-                if let Some(given) = given {
-                    let stray: Vec<&str> = given
-                        .keys()
-                        .map(String::as_str)
-                        .filter(|k| !specs.iter().any(|s| s.name == *k))
-                        .collect();
-                    if !stray.is_empty() {
-                        let _ = write!(
-                            body,
-                            r#"<p class="note">Not declared by the script, removed on save: {}</p>"#,
-                            escape(&stray.join(", "))
-                        );
-                    }
-                }
-            }
-        }
-        if let Err(e) = &given {
-            let _ = write!(body, r#"<p class="banner error">{}</p>"#, escape(&format!("{e:#}")));
-        }
-        if let Some(problem) = inspection.as_ref().and_then(|i| i.params_problem.as_ref()) {
-            let _ = write!(
-                body,
-                r#"<p class="banner warn">Parameter problems (the pipeline starts anyway, but may fail when it runs): {}</p>"#,
-                escape(problem)
-            );
-        }
-        body.push_str("</div></div>");
-    }
-
-    let _ = write!(
-        body,
-        r#"<button type="submit" name="action" value="add-pipeline" class="add"{disabled}>Add pipeline</button></div>"#
-    );
-}
-
 /// The connectivity check that belongs to a section, where there is one.
 fn render_probe(body: &mut String, section: &str, read_only: bool) {
     let probe = match section {
@@ -863,6 +710,8 @@ fn page(body: &str, title_name: &str) -> String {
 <title>Configuration — {title_name} — DICOM Gateway</title>
 <meta name="application-name" content="{title_name}">
 <link rel="stylesheet" href="assets/style.css">
+<link rel="stylesheet" href="assets/forms.css">
+<link rel="stylesheet" href="assets/pages.css">
 <link rel="icon" href="data:,">
 </head>
 <body>
