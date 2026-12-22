@@ -843,6 +843,17 @@ pub struct ScpConfig {
     /// timeout. Default: 300.
     #[serde(default = "default_scp_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
+    /// On a stop or restart the SCP stops accepting and waits for open
+    /// associations to end (#21). `true`: once `shutdown_wait_limit_secs`
+    /// have passed, close the ones still open and carry on, so a restart for a
+    /// renewed certificate always happens. `false`: wait as long as they last.
+    /// Default: true.
+    #[serde(default = "default_true")]
+    pub shutdown_wait_limit: bool,
+    /// The limit for `shutdown_wait_limit`, in seconds. `0` closes open
+    /// associations at once. Default: 900 (15 minutes).
+    #[serde(default = "default_scp_shutdown_wait_limit_secs")]
+    pub shutdown_wait_limit_secs: u64,
     /// Abstract syntaxes accepted on top of the built-in set — typically
     /// private (vendor) storage SOP Class UIDs.
     #[serde(default)]
@@ -896,6 +907,8 @@ impl Default for ScpConfig {
             max_associations: default_max_associations(),
             max_associations_per_peer: None,
             idle_timeout_secs: default_scp_idle_timeout_secs(),
+            shutdown_wait_limit: true,
+            shutdown_wait_limit_secs: default_scp_shutdown_wait_limit_secs(),
             extra_sop_classes: Vec::new(),
             accept_unknown_sop_classes: false,
             cmove_associations: default_cmove_associations(),
@@ -923,6 +936,13 @@ impl ScpConfig {
     pub fn idle_timeout(&self) -> Option<std::time::Duration> {
         (self.idle_timeout_secs > 0)
             .then(|| std::time::Duration::from_secs(self.idle_timeout_secs))
+    }
+
+    /// How long a stop or restart waits for open associations before closing
+    /// them, or `None` to wait as long as they last.
+    pub fn shutdown_wait_limit(&self) -> Option<std::time::Duration> {
+        self.shutdown_wait_limit
+            .then(|| std::time::Duration::from_secs(self.shutdown_wait_limit_secs))
     }
 }
 
@@ -1798,6 +1818,7 @@ fn default_idle_association_secs() -> u64 { 20 }
 fn default_max_associations() -> usize { 10 }
 fn default_cmove_associations() -> usize { 5 }
 fn default_scp_idle_timeout_secs() -> u64 { 300 }
+fn default_scp_shutdown_wait_limit_secs() -> u64 { 900 }
 fn default_acquire_timeout_secs() -> u64 { 300 }
 fn default_log_level() -> String { "info".to_string() }
 fn default_max_file_size() -> u64 { 10 * 1024 * 1024 }
@@ -3500,6 +3521,41 @@ max_associations_per_peer = 3
 max_associations_per_peer = 0
 ").frontend.scp;
         assert_eq!(scp.peer_cap(), PeerCap::Unlimited, "0 opts out of the per-peer cap");
+    }
+
+    #[test]
+    fn scp_shutdown_wait_limit_defaults_to_fifteen_minutes_and_can_be_switched_off() {
+        let scp = parse("[frontend.scp]
+").frontend.scp;
+        assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::from_secs(900)));
+
+        let scp = parse("[frontend.scp]
+shutdown_wait_limit_secs = 60
+").frontend.scp;
+        assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::from_secs(60)));
+
+        let scp = parse("[frontend.scp]
+shutdown_wait_limit = false
+shutdown_wait_limit_secs = 60
+").frontend.scp;
+        assert_eq!(scp.shutdown_wait_limit(), None, "off: wait as long as they last");
+
+        let scp = parse("[frontend.scp]
+shutdown_wait_limit_secs = 0
+").frontend.scp;
+        assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::ZERO), "0 closes at once");
+    }
+
+    /// The shipped example states both keys at their defaults, so the
+    /// choice is visible to whoever edits it.
+    #[test]
+    fn the_example_config_shows_the_shutdown_wait_limit_at_its_default() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/config.toml")).unwrap();
+        assert!(text.lines().any(|l| l.trim() == "shutdown_wait_limit = true"), "config.toml must set shutdown_wait_limit");
+        assert!(text.lines().any(|l| l.trim() == "shutdown_wait_limit_secs = 900"), "config.toml must set shutdown_wait_limit_secs");
+        let shipped = parse(&text).frontend.scp;
+        let default = ScpConfig::default();
+        assert_eq!(shipped.shutdown_wait_limit(), default.shutdown_wait_limit());
     }
 
     #[test]

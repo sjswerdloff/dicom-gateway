@@ -13,11 +13,14 @@
 //! DICOM SCP TCP listener.
 
 use anyhow::{Context, Result};
+use std::collections::HashMap;
+use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::Semaphore;
-use tokio::task::{JoinError, JoinSet};
+use tokio::task::{self, JoinError, JoinSet};
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::{
@@ -127,7 +130,8 @@ async fn serve(
 
     // Every admitted association, so shutdown can wait for them. Finished
     // ones are reaped in the loop below, so the set holds only open ones.
-    let mut associations = JoinSet::new();
+    let mut associations = Associations::default();
+    let wait_limit = config.frontend.scp.shutdown_wait_limit();
 
     loop {
         tokio::select! {
@@ -194,8 +198,14 @@ async fn serve(
                         let tls = tls_config.clone();
                         let guard = gateway.register_scp_assoc(peer_addr.to_string());
                         let admission = Admission::new(permit, peer_slot);
+                        // A second handle on the socket, so shutdown can close an
+                        // association still open when the wait limit is reached.
+                        let closer = std_stream.try_clone()
+                            .inspect_err(|e| warn!(peer = %peer_addr, error = %e,
+                                "Cannot keep a handle to close this association at the shutdown wait limit"))
+                            .ok();
 
-                        associations.spawn(async move {
+                        associations.spawn(closer, async move {
                             if let Err(e) = handle_connection(std_stream, &config, &backend, tls, &pipelines, guard, admission).await {
                                 error!(peer = %peer_addr, error = %e, "Connection handler error");
                             }
@@ -206,8 +216,8 @@ async fn serve(
                     }
                 }
             }
-            Some(ended) = associations.join_next(), if !associations.is_empty() => {
-                log_handler_end(ended);
+            Some(ended) = associations.set.join_next_with_id(), if !associations.set.is_empty() => {
+                associations.reap(ended);
             }
             _ = shutdown.changed() => {
                 if *shutdown.borrow() {
@@ -220,32 +230,100 @@ async fn serve(
 
     // Closed first, so nothing new is admitted while the open ones finish.
     drop(listener);
-    drain(&mut associations, DRAIN_PROGRESS_EVERY).await;
+    // One limit for the whole wait, associations and pipeline work together.
+    let deadline = wait_limit.map(|limit| Instant::now() + limit);
+    drain(&mut associations, DRAIN_PROGRESS_EVERY, deadline).await;
     // Then what the associations started that outlives them: close hooks and
     // the instances pipelines emitted. Their senders were told it succeeded.
-    wait_for_pipelines(&pipelines, DRAIN_PROGRESS_EVERY).await;
+    wait_for_pipelines(&pipelines, DRAIN_PROGRESS_EVERY, deadline).await;
 
     info!("DICOM SCP stopped");
     Ok(())
 }
 
-/// Wait until every association in `associations` has ended, saying how many
-/// remain every `progress_every`. There is no deadline: an active transfer is
-/// allowed to finish, and a silent peer is ended by the idle timeout.
-async fn drain(associations: &mut JoinSet<()>, progress_every: Duration) {
+/// How long closed associations get to end once their sockets are shut down
+/// at the wait limit. A handler blocked on something other than its socket
+/// (a backend call, say) is then left to the process exit.
+const AFTER_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// The open associations: their handler tasks, and a second handle on each
+/// one's socket so shutdown can close it.
+#[derive(Default)]
+struct Associations {
+    set: JoinSet<()>,
+    sockets: HashMap<task::Id, std::net::TcpStream>,
+}
+
+impl Associations {
+    fn spawn(&mut self, socket: Option<std::net::TcpStream>, handler: impl Future<Output = ()> + Send + 'static) {
+        let id = self.set.spawn(handler).id();
+        if let Some(socket) = socket {
+            self.sockets.insert(id, socket);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.set.is_empty()
+    }
+
+    /// Forget an ended association. A handler that returned has already
+    /// logged its own error; only a panic or a cancellation is left to report.
+    fn reap(&mut self, ended: Result<(task::Id, ()), JoinError>) {
+        let id = match ended {
+            Ok((id, ())) => id,
+            Err(e) => {
+                error!(error = %e, "Association handler did not finish normally");
+                e.id()
+            }
+        };
+        self.sockets.remove(&id);
+    }
+
+    /// Shut down the socket of every association still open. Its handler's
+    /// next read or write fails, and it aborts the association and returns.
+    fn close_all(&mut self) {
+        for socket in self.sockets.values() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// Wait until every association has ended, saying how many remain every
+/// `progress_every`. An active transfer is allowed to finish and a silent
+/// peer is ended by the idle timeout. At `deadline`, if there is one, the
+/// associations still open are closed.
+async fn drain(associations: &mut Associations, progress_every: Duration, deadline: Option<Instant>) {
     if associations.is_empty() {
         return;
     }
     info!(
         open = associations.len(),
+        wait_limit_secs = ?deadline.map(|d| d.saturating_duration_since(Instant::now()).as_secs()),
         "SCP no longer accepting; waiting for open associations to finish"
     );
-    let mut progress = tokio::time::interval_at(tokio::time::Instant::now() + progress_every, progress_every);
+    let mut progress = tokio::time::interval_at(Instant::now() + progress_every, progress_every);
+    let mut limit = deadline;
     while !associations.is_empty() {
         tokio::select! {
-            Some(ended) = associations.join_next() => log_handler_end(ended),
+            Some(ended) = associations.set.join_next_with_id() => associations.reap(ended),
             _ = progress.tick() => {
                 info!(open = associations.len(), "Still waiting for open associations to finish");
+            }
+            () = sleep_until_or_never(limit) => {
+                if deadline == limit {
+                    warn!(open = associations.len(),
+                          "Shutdown wait limit reached (shutdown_wait_limit_secs); closing the associations still open");
+                    associations.close_all();
+                    limit = Some(Instant::now() + AFTER_CLOSE_GRACE);
+                } else {
+                    warn!(open = associations.len(),
+                          "Associations still running after their sockets were closed; not waiting for them");
+                    return;
+                }
             }
         }
     }
@@ -253,31 +331,36 @@ async fn drain(associations: &mut JoinSet<()>, progress_every: Duration) {
 }
 
 /// Wait until no pipeline has a close hook running or an emitted instance not
-/// yet stored, saying how much remains every `progress_every`.
-async fn wait_for_pipelines(pipelines: &PipelineRegistry, progress_every: Duration) {
+/// yet stored, saying how much remains every `progress_every`, or until
+/// `deadline`.
+async fn wait_for_pipelines(pipelines: &PipelineRegistry, progress_every: Duration, deadline: Option<Instant>) {
     if pipelines.pending() == 0 {
         return;
     }
     info!(pending = pipelines.pending(), "Waiting for pipeline close hooks and emitted instances");
     let idle = pipelines.wait_idle();
     tokio::pin!(idle);
-    let mut progress = tokio::time::interval_at(tokio::time::Instant::now() + progress_every, progress_every);
+    let mut progress = tokio::time::interval_at(Instant::now() + progress_every, progress_every);
     loop {
         tokio::select! {
             () = &mut idle => break,
             _ = progress.tick() => {
                 info!(pending = pipelines.pending(), "Still waiting for pipeline work to finish");
             }
+            () = sleep_until_or_never(deadline) => {
+                warn!(pending = pipelines.pending(),
+                      "Shutdown wait limit reached (shutdown_wait_limit_secs); not waiting for the rest of the pipeline work");
+                return;
+            }
         }
     }
     info!("Pipeline work has finished");
 }
 
-/// A handler that returned has already logged its own error; only a panic or
-/// a cancellation is left to report here.
-fn log_handler_end(ended: Result<(), JoinError>) {
-    if let Err(e) = ended {
-        error!(error = %e, "Association handler did not finish normally");
+async fn sleep_until_or_never(deadline: Option<Instant>) {
+    match deadline {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -287,7 +370,7 @@ mod tests {
     //! can be in when shutdown arrives: none open; mid-association with more
     //! to send; connected but silent. Each must end with `serve` returning,
     //! and only the first may return before the association ends.
-    use super::{drain, serve};
+    use super::{drain, serve, Associations};
     use crate::config::Config;
     use crate::dimse::scp::handler::tests::{scu_cfg, test_backend, test_gateway};
     use crate::dimse::scu::client::{establish_association_cstore, IMPLICIT_VR_LE};
@@ -295,7 +378,6 @@ mod tests {
     use std::sync::{mpsc, Arc};
     use std::time::{Duration, Instant};
     use tokio::net::TcpListener;
-    use tokio::task::JoinSet;
 
     const CT_STORAGE: &str = "1.2.840.10008.5.1.4.1.1.2";
 
@@ -305,10 +387,74 @@ mod tests {
 
     #[tokio::test]
     async fn drain_of_nothing_returns_at_once() {
-        let mut none = JoinSet::new();
-        tokio::time::timeout(Duration::from_millis(100), drain(&mut none, Duration::from_secs(10)))
+        let mut none = Associations::default();
+        tokio::time::timeout(Duration::from_millis(100), drain(&mut none, Duration::from_secs(10), None))
             .await
             .expect("an empty drain does not wait");
+    }
+
+    /// Start `serve` with `toml_text`, open an association and hold it
+    /// silent, then shut down. How long `serve` took to return, or `None`
+    /// if it was still waiting after `give_up`.
+    async fn shutdown_with_a_held_association(toml_text: &str, give_up: Duration) -> Option<Duration> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (backend, _) = test_backend(true, vec![], false, vec![]);
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let server = tokio::spawn(serve(listener, config(toml_text), Arc::new(backend), stop_rx, test_gateway()));
+
+        let (established, wait_established) = mpsc::channel();
+        let (finished, wait_finished) = mpsc::channel::<()>();
+        let scu = std::thread::spawn(move || {
+            let assoc = establish_association_cstore(
+                &scu_cfg(addr.port()),
+                &[(CT_STORAGE.to_string(), IMPLICIT_VR_LE.to_string())],
+                None,
+            )
+            .unwrap();
+            established.send(()).unwrap();
+            let _ = wait_finished.recv();
+            drop(assoc);
+        });
+        tokio::task::spawn_blocking(move || wait_established.recv().unwrap()).await.unwrap();
+
+        let started = Instant::now();
+        stop.send(true).unwrap();
+        let ended = match tokio::time::timeout(give_up, server).await {
+            Ok(joined) => {
+                joined.unwrap().unwrap();
+                Some(started.elapsed())
+            }
+            Err(_) => None,
+        };
+        finished.send(()).unwrap();
+        scu.join().unwrap();
+        ended
+    }
+
+    /// The wait limit closes an association that would otherwise hold a
+    /// shutdown for good (the idle timeout is off here, so nothing else would).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_shutdown_wait_limit_closes_associations_still_open() {
+        let took = shutdown_with_a_held_association(
+            "[frontend.scp]\nidle_timeout_secs = 0\nshutdown_wait_limit = true\nshutdown_wait_limit_secs = 1\n",
+            Duration::from_secs(10),
+        )
+        .await
+        .expect("serve returned once the limit closed the association");
+        assert!(took >= Duration::from_millis(900), "not before the limit: {took:?}");
+        assert!(took < Duration::from_secs(4), "soon after the 1 s limit: {took:?}");
+    }
+
+    /// With the limit off, the same association holds the shutdown.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn with_the_limit_off_shutdown_waits_for_the_association() {
+        let took = shutdown_with_a_held_association(
+            "[frontend.scp]\nidle_timeout_secs = 0\nshutdown_wait_limit = false\nshutdown_wait_limit_secs = 1\n",
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(took, None, "still waiting 3 s after shutdown, past the 1 s that the switched-off limit names");
     }
 
     #[tokio::test(flavor = "multi_thread")]

@@ -458,6 +458,9 @@ pub fn sections(d: &ConfigDraft) -> Vec<Section> {
                 number("scp.max_assoc_per_peer", "Max per peer", &d.scp.max_assoc_per_peer,
                     "blank shares the pool between peers; 0 disables the cap"),
                 number("scp.idle_timeout_secs", "Idle timeout", &d.scp.idle_timeout_secs, "seconds"),
+                boolean("scp.shutdown_wait_limit", "Limit the shutdown wait", d.scp.shutdown_wait_limit,
+                    "on a stop or restart, close associations still open after the limit; off waits as long as they last"),
+                number("scp.shutdown_wait_limit_secs", "Shutdown wait limit", &d.scp.shutdown_wait_limit_secs, "seconds"),
                 list("scp.extra_sop_classes", "Extra SOP classes", &d.scp.extra_sop_classes,
                     "one UID per line — private storage classes to accept besides the built-in set"),
                 boolean("scp.accept_unknown_sop_classes", "Accept unknown SOP classes",
@@ -855,6 +858,8 @@ pub fn apply(d: &mut ConfigDraft, form: &HashMap<String, String>) {
     text_field!("scp.max_assoc" => scp.max_assoc);
     text_field!("scp.max_assoc_per_peer" => scp.max_assoc_per_peer);
     text_field!("scp.idle_timeout_secs" => scp.idle_timeout_secs);
+    d.scp.shutdown_wait_limit = b("scp.shutdown_wait_limit");
+    text_field!("scp.shutdown_wait_limit_secs" => scp.shutdown_wait_limit_secs);
     text_field!("scp.extra_sop_classes" => scp.extra_sop_classes);
     d.scp.accept_unknown_sop_classes = b("scp.accept_unknown_sop_classes");
     text_field!("scp.cmove_associations" => scp.cmove_associations);
