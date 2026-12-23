@@ -903,13 +903,18 @@ async fn a_caller_that_stops_reading_is_cut_off_at_the_idle_timeout() {
     let handler = tokio::spawn(async move {
         handle_connection(stream, &cfg, &backend, None, &PipelineRegistry::default(), guard, Admission::default()).await
     });
-    let handled = tokio::time::timeout(std::time::Duration::from_secs(40), handler).await;
+    // Without the write timeout the handler never returns, so returning at all is
+    // the property. The ceiling only names a regression before nextest's 120 s kill:
+    // building and sending 64 MB in a debug build took 39 s on a clamped runner (#34),
+    // so no tighter constant is safe, and none is needed to catch the fault.
+    let handled = tokio::time::timeout(std::time::Duration::from_secs(100), handler).await;
     let took = started.elapsed();
     finished.send(()).unwrap();
     scu.join().unwrap();
-    handled.expect("the handler returned once its write made no progress for the idle timeout").unwrap().ok();
-    // Most of this is building and sending 64 MB in a debug build.
-    assert!(took < std::time::Duration::from_secs(30), "cut off soon after the write stalled: {took:?}");
+    handled
+        .unwrap_or_else(|_| panic!("the handler was still blocked after {took:?}: a write with no progress was never cut off"))
+        .unwrap()
+        .ok();
 }
 
 /// A C-GET sends back to its caller: Begin Transferring, then Instances
