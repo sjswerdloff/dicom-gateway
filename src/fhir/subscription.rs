@@ -524,7 +524,7 @@ pub fn start_subscription_delivery_task(
 
             let measured = |started: Instant, ok: bool| {
                 if let Some(t) = state.gateway.perf.telemetry() {
-                    t.background(Task::FhirNotification, started.elapsed(), ok);
+                    t.background(Task::FhirNotification, started.elapsed(), ok, &[]);
                 }
             };
             let started = Instant::now();

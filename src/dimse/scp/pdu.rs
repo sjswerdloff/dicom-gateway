@@ -30,6 +30,7 @@ use crate::dimse::{
     DimseCommand, C_ECHO_RQ, C_FIND_RQ, C_GET_RQ, C_MOVE_RQ, C_STORE_RQ, EXPLICIT_VR_LE,
     IMPLICIT_VR_LE, RT_SOP_CLASSES,
 };
+use crate::perf::OpKind;
 
 // ── Association message type ──────────────────────────────────────────────────
 
@@ -42,6 +43,20 @@ pub(super) enum AssocMessage {
     Release,
     Abort,
     Unknown(u16),
+}
+
+impl AssocMessage {
+    /// The operation it asks for, if it asks for one.
+    pub(super) fn op_kind(&self) -> Option<OpKind> {
+        match self {
+            Self::CFind { .. } => Some(OpKind::CFind),
+            Self::CGet { .. } => Some(OpKind::CGet),
+            Self::CMove { .. } => Some(OpKind::CMove),
+            Self::CStore { .. } => Some(OpKind::CStore),
+            Self::CEcho { .. } => Some(OpKind::CEcho),
+            Self::Release | Self::Abort | Self::Unknown(_) => None,
+        }
+    }
 }
 
 // ── Message receiving ─────────────────────────────────────────────────────────

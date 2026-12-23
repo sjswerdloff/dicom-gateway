@@ -16,18 +16,67 @@ use std::io::{Read, Write};
 
 use anyhow::Result;
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
-use tracing::{debug, info};
+use tracing::{debug, error, info};
 
 use crate::audit::{context::{InstanceIds, Parties}, Outcome, QueryPayload};
 use crate::backend::{Backend, BackendTrait, FindQuery};
 use crate::perf::OpMeter;
-use crate::dimse::{build_cfind_rsp_command, DimseCommand, STATUS_PENDING, STATUS_SUCCESS};
+use crate::config::DimseService;
+use crate::dimse::{
+    build_cfind_rsp_command, build_cfind_rsp_command_with_comment, DimseCommand,
+    STATUS_FAILURE_CANNOT_UNDERSTAND, STATUS_PENDING, STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
+};
+use crate::tui::ScpOp;
 
+use super::association::{refuse_unserved, AssocContext};
 use super::mapping::{cget_uids, query_level};
 use super::pdu::{decode_dataset, encode_dataset, send_command, send_data};
 
+/// Answer a C-FIND-RQ, failures included, and return the status sent.
+pub(super) async fn serve_cfind<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx: &AssocContext<'_>,
+    cmd: &DimseCommand,
+    id_bytes: &[u8],
+    ctx_id: u8,
+    ts_uid: &str,
+    meter: &OpMeter,
+) -> u16
+where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    debug!(msg_id = cmd.message_id, sop_class = %cmd.affected_sop_class,
+           ctx_id, ts = %ts_uid, "C-FIND-RQ received");
+    if refuse_unserved(assoc, ctx, DimseService::CFind, cmd, ctx_id, meter, |status| {
+        build_cfind_rsp_command(&cmd.affected_sop_class, cmd.message_id, status, false)
+    }) {
+        return STATUS_SOP_CLASS_NOT_SUPPORTED;
+    }
+    ctx.guard.set_op(ScpOp::CFind);
+    let status = match handle_cfind(
+        assoc, cmd, id_bytes, ctx_id, ts_uid, ctx.backend, ctx.token.as_deref(), meter,
+        ctx.parties.as_ref(),
+    ).await {
+        Ok(()) => STATUS_SUCCESS,
+        Err(e) => {
+            error!(error = %format!("{e:#}"), "C-FIND processing error");
+            // A refused query says why; other failures keep no comment.
+            let rsp = build_cfind_rsp_command_with_comment(
+                &cmd.affected_sop_class, cmd.message_id,
+                STATUS_FAILURE_CANNOT_UNDERSTAND, false,
+                crate::error::GatewayError::bad_query(&e),
+            );
+            let _ = tokio::task::block_in_place(|| meter.delivery(|| send_command(assoc, ctx_id, rsp)));
+            STATUS_FAILURE_CANNOT_UNDERSTAND
+        }
+    };
+    ctx.guard.set_op(ScpOp::Idle);
+    status
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) async fn handle_cfind<S>(
+async fn handle_cfind<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     id_bytes: &[u8],

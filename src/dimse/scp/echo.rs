@@ -16,16 +16,51 @@ use std::io::{Read, Write};
 
 use anyhow::Result;
 use dicom_ul::association::{server::ServerAssociation, CloseSocket, SyncAssociation};
-use tracing::{info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::backend::{Backend, BackendTrait};
-use crate::dimse::{build_cecho_rsp_command, DimseCommand, STATUS_FAILURE, STATUS_SUCCESS};
+use crate::config::DimseService;
+use crate::dimse::{
+    build_cecho_rsp_command, DimseCommand, STATUS_FAILURE, STATUS_FAILURE_CANNOT_UNDERSTAND,
+    STATUS_SOP_CLASS_NOT_SUPPORTED, STATUS_SUCCESS,
+};
 use crate::perf::OpMeter;
+use crate::tui::ScpOp;
 
+use super::association::{refuse_unserved, AssocContext};
 use super::pdu::send_command;
 
 /// Answer a C-ECHO-RQ and return the status sent.
-pub(super) async fn handle_cecho<S>(
+pub(super) async fn serve_cecho<S>(
+    assoc: &mut ServerAssociation<S>,
+    ctx: &AssocContext<'_>,
+    cmd: &DimseCommand,
+    ctx_id: u8,
+    meter: &OpMeter,
+) -> u16
+where
+    S: Read + Write + CloseSocket + Send + 'static,
+    ServerAssociation<S>: SyncAssociation<S>,
+{
+    debug!(msg_id = cmd.message_id, "C-ECHO-RQ received");
+    if refuse_unserved(assoc, ctx, DimseService::CEcho, cmd, ctx_id, meter, |status| {
+        build_cecho_rsp_command(&cmd.affected_sop_class, cmd.message_id, status)
+    }) {
+        return STATUS_SOP_CLASS_NOT_SUPPORTED;
+    }
+    ctx.guard.set_op(ScpOp::CEcho);
+    let status = match handle_cecho(assoc, cmd, ctx_id, ctx.backend, meter).await {
+        Ok(status) => status,
+        Err(e) => {
+            error!(error = %e, "C-ECHO processing error");
+            STATUS_FAILURE_CANNOT_UNDERSTAND
+        }
+    };
+    ctx.guard.set_op(ScpOp::Idle);
+    status
+}
+
+async fn handle_cecho<S>(
     assoc: &mut ServerAssociation<S>,
     cmd: &DimseCommand,
     ctx_id: u8,

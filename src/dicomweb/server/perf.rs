@@ -122,6 +122,7 @@ pub(super) async fn measure_request(
         .map(|ConnectInfo(addr)| addr.to_string())
         .unwrap_or_default();
 
+    perf.recorder.trace(&meter, kind, Some(request.headers()));
     request.extensions_mut().insert(meter.clone());
     let response = next.run(request).await;
     // Headers are ready: for HTTP that is the first result.
@@ -312,6 +313,7 @@ mod tests {
             sop_classes_negotiation: false,
         });
         let recorder = Arc::clone(&gateway.perf);
+        let traces = crate::telemetry::tests::trace_into_memory(&gateway, 0.0, true);
         let router = build_router(Arc::new(AppState::new(backend, gateway, None, 3600)), "/dicomweb", None, None);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -323,7 +325,12 @@ mod tests {
         });
 
         let client = reqwest::Client::new();
-        let qido = client.get(format!("{base}/dicomweb/studies")).send().await.unwrap();
+        let qido = client
+            .get(format!("{base}/dicomweb/studies"))
+            .header("traceparent", "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(qido.status().as_u16(), 200);
         qido.bytes().await.unwrap();
         let wado = client.get(format!("{base}/dicomweb/studies/1.2.3")).send().await.unwrap();
@@ -344,6 +351,9 @@ mod tests {
         server.abort();
 
         assert_eq!(report.ops.len(), 2, "health checks are not measured");
+        let traces = traces.get_finished_spans().unwrap();
+        assert_eq!(traces.len(), 1, "only the request whose client traces it");
+        assert_eq!(traces[0].parent_span_id.to_string(), "00f067aa0ba902b7");
         let qido = &report.ops[0];
         assert_eq!((qido.kind.as_str(), qido.outcome.as_str()), ("qido_studies", "success"));
         assert_eq!((qido.status, qido.instances, qido.via.as_str()), (Some(200), 2, "test"));
