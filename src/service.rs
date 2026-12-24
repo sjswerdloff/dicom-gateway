@@ -215,6 +215,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
 
     let rt = tokio::runtime::Runtime::new()?;
     let result = rt.block_on(async move {
+        report_stop_pending(status_handle, stop_rx.clone());
         crate::spawn_config_watcher(watched_config, Arc::clone(&stop_tx), Arc::clone(&restart_for_watcher));
         crate::cert_watch::spawn(cert_baseline, stop_tx, restart_for_watcher);
         if let Some(endpoint) = observe_endpoint {
@@ -279,6 +280,44 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         .map_err(|e| anyhow!("Failed to set service status Stopped: {}", e))?;
 
     result
+}
+
+/// How often a stopping service tells the SCM it is still stopping.
+const STOP_PENDING_EVERY: Duration = Duration::from_secs(10);
+/// The wait hint sent with each report: longer than the interval, so the SCM
+/// never judges the stop hung between two reports.
+const STOP_PENDING_HINT: Duration = Duration::from_secs(30);
+
+/// Once shutdown begins, report STOP_PENDING to the SCM, with a new checkpoint
+/// every [`STOP_PENDING_EVERY`], until the runtime ends (#22). A stop can
+/// wait for open associations and pipeline work for up to
+/// `shutdown_wait_limit_secs`; without this the service shows RUNNING all
+/// that time. `run_service` reports Stopped after `shut_down_runtime`, so a
+/// late report from here cannot follow it.
+fn report_stop_pending(
+    status_handle: service_control_handler::ServiceStatusHandle,
+    mut stop_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        if stop_rx.wait_for(|stopping| *stopping).await.is_err() {
+            return;
+        }
+        for checkpoint in 1u32.. {
+            let pending = ScmStatus {
+                service_type: ServiceType::OWN_PROCESS,
+                current_state: ServiceState::StopPending,
+                controls_accepted: ServiceControlAccept::empty(),
+                exit_code: ServiceExitCode::Win32(0),
+                checkpoint,
+                wait_hint: STOP_PENDING_HINT,
+                process_id: None,
+            };
+            if let Err(e) = status_handle.set_service_status(pending) {
+                warn!(error = %e, "Cannot report STOP_PENDING to the SCM");
+            }
+            tokio::time::sleep(STOP_PENDING_EVERY).await;
+        }
+    });
 }
 
 // ── Service dispatcher (try-as-service) ───────────────────────────────────────
