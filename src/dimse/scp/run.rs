@@ -305,11 +305,16 @@ impl Associations {
 #[cfg(windows)]
 fn cancel_blocked_io(socket: &std::net::TcpStream) {
     use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::{Foundation::ERROR_NOT_FOUND, System::IO::CancelIoEx};
     // SAFETY: the handle is open for as long as `socket` is borrowed, and a
-    // null OVERLAPPED asks for all of its pending I/O. It fails when nothing
-    // is pending, which is fine.
-    unsafe {
-        windows_sys::Win32::System::IO::CancelIoEx(socket.as_raw_socket() as _, std::ptr::null());
+    // null OVERLAPPED asks for all of its pending I/O.
+    let cancelled = unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
+    if cancelled == 0 {
+        let e = std::io::Error::last_os_error();
+        // Nothing was pending: the handler is not blocked on its socket.
+        if e.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+            warn!(error = %e, "Cannot cancel the pending I/O of an association at the shutdown wait limit");
+        }
     }
 }
 
