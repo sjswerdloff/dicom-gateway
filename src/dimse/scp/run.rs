@@ -286,11 +286,34 @@ impl Associations {
         self.sockets.remove(&id);
     }
 
-    /// Shut down the socket of every association still open. Its handler's
-    /// next read or write fails, and it aborts the association and returns.
+    /// Shut down the socket of every association still open. The read or write
+    /// its handler is blocked in, or its next one, fails, and it aborts the
+    /// association and returns.
     fn close_all(&mut self) {
         for socket in self.sockets.values() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
+            #[cfg(windows)]
+            cancel_blocked_io(socket);
+        }
+    }
+}
+
+/// End the read or write another thread is blocked in on `socket`. On Windows
+/// `shutdown` affects only calls made after it; one already waiting stays
+/// blocked until the peer acts. Call it after `shutdown`, so the thread cannot
+/// block again.
+#[cfg(windows)]
+fn cancel_blocked_io(socket: &std::net::TcpStream) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::{Foundation::ERROR_NOT_FOUND, System::IO::CancelIoEx};
+    // SAFETY: the handle is open for as long as `socket` is borrowed, and a
+    // null OVERLAPPED asks for all of its pending I/O.
+    let cancelled = unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
+    if cancelled == 0 {
+        let e = std::io::Error::last_os_error();
+        // Nothing was pending: the handler is not blocked on its socket.
+        if e.raw_os_error() != Some(ERROR_NOT_FOUND as i32) {
+            warn!(error = %e, "Cannot cancel the pending I/O of an association at the shutdown wait limit");
         }
     }
 }
