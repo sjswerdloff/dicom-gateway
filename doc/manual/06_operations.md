@@ -320,7 +320,7 @@ On Linux the process replaces itself and keeps its PID, so systemd sees no resta
 
 A stop and a restart end the same way, in this order:
 
-1. **The DIMSE listener closes** and the open associations finish. One that is transferring completes; one that has gone silent ends at `[frontend.scp] idle_timeout_secs` (300 s by default). New connections are refused, and senders retry after the restart.
+1. **The DIMSE listener closes** and the open associations finish. One that is transferring completes; one that has gone silent ends at `[frontend.scp] idle_timeout_secs` (300 s by default). New connections are refused. Senders that retry, as most modalities and PACS do, deliver after the restart; with others someone has to send again.
 2. **Pipeline work** those associations started finishes: `on_association_closed` hooks, and instances any hook emitted that are not yet stored.
 3. **Sends and patient changes** already accepted finish: SEND-RS deliveries, sends from the archive browser, and operations on the Patients page.
 4. **DICOMweb closes** and its open requests finish. Until here DICOMweb, the admin UI, the archive browser and the observe endpoint serve as usual, so an open association takes only the DIMSE listener offline.
@@ -330,7 +330,7 @@ The terminal UI of an interactive run closes at the first step.
 
 All of this shares one limit, `[frontend.scp] shutdown_wait_limit_secs` (900 s by default), which starts with step 1. At the limit
 
-- associations still open are closed. Their senders see the association drop and resend. One that does not end within 5 seconds of being closed is logged and left;
+- associations still open are closed, and the log says so (`Shutdown wait limit reached`). DICOM does not require a sender to send again by itself, so check that everything from those senders has arrived, and send what is missing again. An association that does not end within 5 seconds of being closed is logged and left;
 - pipeline work still pending is dropped: a close hook still running, and emitted instances not yet stored, are lost. The log says how much (`pending`);
 - DICOMweb requests still running get 30 seconds more, and so do sends and patient changes. Then they are cut off, and the log names the sends and changes (`Background jobs still running at the shutdown wait limit`). A send has to be repeated; an interrupted patient change can be resumed from the history on the Patients page.
 
@@ -341,6 +341,8 @@ While it waits for associations, pipeline work or sends, the log says so every 1
 A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it.
 
 A service manager must not cut the wait short, or open associations are aborted and the final database checkpoint and the audit stop event are missing. The systemd unit that `service install` writes therefore sets `TimeoutStopSec=infinity`: the gateway keeps to its own limit, which can change after the unit was written. **Units installed by an earlier version, or written by hand, lack it, and systemd kills the gateway after 90 seconds.** Run `service install` again, or add the line. To end a stop that takes too long, run `systemctl kill <unit>`, which counts as the second signal.
+
+**Shutting down the computer can then take as long as the wait,** 15 minutes by default. Do not cut the power: that skips the final database checkpoint. If the computer has to go down quickly, first run `systemctl stop <unit>`, and `systemctl kill <unit>` if that takes too long, and then shut it down.
 
 ---
 
