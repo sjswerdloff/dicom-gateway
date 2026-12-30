@@ -96,7 +96,7 @@ fn describe_wait(associations: usize, jobs: usize, left: Option<Duration>) -> St
         n => Some(format!("{n} {many}")),
     };
     let what: Vec<String> = [
-        count(associations, "open DICOM association", "open DICOM associations"),
+        count(associations, "open DICOM connection (association)", "open DICOM connections (associations)"),
         count(jobs, "background job (a send or a patient change)", "background jobs (sends or patient changes)"),
     ]
     .into_iter()
@@ -104,14 +104,14 @@ fn describe_wait(associations: usize, jobs: usize, left: Option<Duration>) -> St
     .collect();
     let what = if what.is_empty() { "work it has already accepted".to_string() } else { what.join(" and ") };
     let limit = match left.map(|l| l.as_secs()) {
-        None => "There is no limit on this wait ([frontend.scp] shutdown_wait_limit is off).".to_string(),
-        Some(0) => "The wait limit is reached: what is still open is being closed.".to_string(),
-        Some(secs @ 1..120) => format!("Whatever is still open in {secs} seconds is closed."),
-        Some(secs) => format!("Whatever is still open in {} minutes is closed.", secs.div_ceil(60)),
+        None => "There is no time limit ([frontend.scp] shutdown_wait_limit is off).".to_string(),
+        Some(0..=1) => "The time limit is reached, so it is closing what is still open.".to_string(),
+        Some(secs @ 2..120) => format!("It waits at most {secs} seconds more, then closes what is still open."),
+        Some(secs) => format!("It waits at most {} minutes more, then closes what is still open.", secs.div_ceil(60)),
     };
     format!(
-        "The gateway is waiting for {what} to finish before it stops. {limit} \
-         It takes no new DICOM associations meanwhile. The saved configuration applies when it starts again."
+        "The gateway is waiting for {what} to finish. {limit} \
+         Until it has started again, it refuses new DICOM connections and the old configuration applies."
     )
 }
 

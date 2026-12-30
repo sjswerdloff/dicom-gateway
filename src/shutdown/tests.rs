@@ -163,10 +163,10 @@ async fn web_and_pages_serve_until_the_last_association_ends() {
     assert!(instance.serving().await, "DICOMweb, the admin UI and the archive browser serve during the wait");
     assert!(!instance.running.is_finished());
     let (_, body) = get(&status).await.unwrap();
-    assert!(body.contains("waiting for 1 open DICOM association to finish"), "{body}");
-    assert!(body.contains("in 15 minutes"), "the default limit: {body}");
+    assert!(body.contains("waiting for 1 open DICOM connection (association) to finish"), "{body}");
+    assert!(body.contains("at most 15 minutes more"), "the default limit: {body}");
     let (_, page) = get(&format!("http://{admin}/config")).await.unwrap();
-    assert!(page.contains("waiting for 1 open DICOM association to finish"), "the configuration page says so too");
+    assert!(page.contains("waiting for 1 open DICOM connection (association) to finish"), "the configuration page says so too");
 
     drop(peer);
     instance.ended().await.unwrap();
@@ -392,14 +392,15 @@ fn the_wait_is_described_by_what_is_open_and_when_it_ends() {
     let secs = |s| Some(Duration::from_secs(s));
     for (associations, jobs, left, expected) in [
         (0, 0, secs(900), "waiting for work it has already accepted to finish"),
-        (1, 0, secs(900), "waiting for 1 open DICOM association to finish"),
-        (2, 1, secs(900), "waiting for 2 open DICOM associations and 1 background job (a send or a patient change) to finish"),
+        (1, 0, secs(900), "waiting for 1 open DICOM connection (association) to finish"),
+        (2, 1, secs(900), "waiting for 2 open DICOM connections (associations) and 1 background job (a send or a patient change) to finish"),
         (0, 2, None, "waiting for 2 background jobs (sends or patient changes) to finish"),
-        (1, 0, None, "no limit on this wait"),
-        (1, 0, secs(0), "limit is reached"),
-        (1, 0, secs(119), "in 119 seconds"),
-        (1, 0, secs(120), "in 2 minutes"),
-        (1, 0, secs(121), "in 3 minutes"),
+        (1, 0, None, "no time limit"),
+        (1, 0, secs(1), "limit is reached"),
+        (1, 0, secs(2), "at most 2 seconds more"),
+        (1, 0, secs(119), "at most 119 seconds more"),
+        (1, 0, secs(120), "at most 2 minutes more"),
+        (1, 0, secs(121), "at most 3 minutes more"),
     ] {
         let text = describe_wait(associations, jobs, left);
         assert!(text.contains(expected), "{text}");
