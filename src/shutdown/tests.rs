@@ -380,6 +380,13 @@ async fn a_page_started_after_the_stop_sees_it() {
     }
 }
 
+#[tokio::test]
+async fn a_limit_too_large_for_the_clock_is_no_limit() {
+    assert_eq!(Shutdown::default().begin(Some(Duration::from_secs(i64::MAX as u64))), None);
+    assert_eq!(Shutdown::default().begin(Some(Duration::MAX)), None);
+    assert!(Shutdown::default().begin(Some(Duration::from_secs(86_400))).is_some());
+}
+
 #[test]
 fn the_wait_is_described_by_what_is_open_and_when_it_ends() {
     let secs = |s| Some(Duration::from_secs(s));

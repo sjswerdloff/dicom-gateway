@@ -56,9 +56,10 @@ impl Default for Shutdown {
 
 impl Shutdown {
     /// Start the wait, or join the one already started: every part of a
-    /// shutdown shares one deadline.
+    /// shutdown shares one deadline. A limit too large for the clock is none;
+    /// `validate` refuses it, but a stop is no place to rely on that.
     pub(crate) fn begin(&self, limit: Option<Duration>) -> Option<Instant> {
-        *self.deadline.get_or_init(|| limit.map(|limit| Instant::now() + limit))
+        *self.deadline.get_or_init(|| limit.and_then(|limit| Instant::now().checked_add(limit)))
     }
 
     /// The stop signal of the admin UI, the archive browser and the observe
