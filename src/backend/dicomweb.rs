@@ -790,8 +790,11 @@ mod tests {
         }
         let (dw, rows, _) = filed(&meter);
         let body_delay = body_delay_us.load(std::sync::atomic::Ordering::Relaxed);
+        // The rest of the delay is download, less however late a busy host starts the
+        // reader. Charged to the server instead, download would be close to zero, so half
+        // of the rest tells the two apart without a guess at that lateness.
         assert!(
-            dw.download_us + before_body + SLACK_US >= body_delay,
+            dw.download_us >= body_delay.saturating_sub(before_body) / 2,
             "slow body is download: {} µs, of a {body_delay} µs body delay with {before_body} µs before reading began",
             dw.download_us
         );
