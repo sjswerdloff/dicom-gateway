@@ -747,7 +747,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         // When the response head was flushed, and how long the body delay really took:
-        // a QoS-clamped host stretches the sleep, and wakes the client late (#34).
+        // a QoS-clamped host stretches the sleep, and wakes the client late.
         let head_flushed = Arc::new(Mutex::new(None::<std::time::Instant>));
         let body_delay_us = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (flushed, delayed) = (Arc::clone(&head_flushed), Arc::clone(&body_delay_us));
@@ -790,15 +790,18 @@ mod tests {
         }
         let (dw, rows, _) = filed(&meter);
         let body_delay = body_delay_us.load(std::sync::atomic::Ordering::Relaxed);
+        // The rest of the delay is download, less however late a busy host starts the
+        // reader. Charged to the server instead, download would be close to zero, so half
+        // of the rest tells the two apart without a guess at that lateness.
         assert!(
-            dw.download_us + before_body + SLACK_US >= body_delay,
+            dw.download_us >= body_delay.saturating_sub(before_body) / 2,
             "slow body is download: {} µs, of a {body_delay} µs body delay with {before_body} µs before reading began",
             dw.download_us
         );
         // The server phase is the request until the head's flush, then the late wake: at
         // most `before_body` after the flush. Charging the body wait to the server adds
         // it on top, which shows whenever the wake is shorter than the delay. A wake as
-        // long as the delay leaves this run unable to tell the two apart (#36 review).
+        // long as the delay leaves this run unable to tell the two apart.
         let to_flush = micros(flushed_at.saturating_duration_since(requested));
         assert!(
             dw.server_us <= to_flush + before_body + SLACK_US,

@@ -796,7 +796,7 @@ mod tests {
         assert_eq!(store_calls.lock().unwrap().len(), 10);
     }
 
-    /// Shutdown waits for what outlives an association (#23 review): the
+    /// Shutdown waits for what outlives an association: the
     /// close hook, and then the batch it emitted until that batch is stored.
     /// The test holds the emit queue's receiver, so "not yet stored" lasts
     /// exactly as long as the test keeps the batch.
