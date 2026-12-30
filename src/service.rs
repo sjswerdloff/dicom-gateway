@@ -245,7 +245,7 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
         store.checkpoint();
     }
     // Before reporting Stopped: a handler left running past the shutdown wait
-    // limit would otherwise hold the runtime's Drop, and the stop, forever (#27).
+    // limit would otherwise hold the runtime's Drop, and the stop, forever.
     // Telemetry exports from its own thread, so it still stops last, below.
     crate::shut_down_runtime(rt);
 
@@ -289,7 +289,7 @@ const STOP_PENDING_EVERY: Duration = Duration::from_secs(10);
 const STOP_PENDING_HINT: Duration = Duration::from_secs(30);
 
 /// Once shutdown begins, report STOP_PENDING to the SCM, with a new checkpoint
-/// every [`STOP_PENDING_EVERY`], until the runtime ends (#22). A stop can
+/// every [`STOP_PENDING_EVERY`], until the runtime ends. A stop can
 /// wait for open associations and pipeline work for up to
 /// `shutdown_wait_limit_secs`; without this the service shows RUNNING all
 /// that time. `run_service` reports Stopped after `shut_down_runtime`, so a

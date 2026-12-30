@@ -119,7 +119,7 @@ fn a_delivery_still_open_at_the_end_is_counted() {
     let perf = PerfRecorder::new();
     // The only gateway time here is between the meter's start and the first delivery
     // opening: two adjacent statements, timed as they really ran. A QoS-clamped host
-    // can pause the thread right there for several ms (#34).
+    // can pause the thread right there for several ms.
     let before_start = std::time::Instant::now();
     let meter = OpMeter::start();
     let waiting = meter.open_delivery();

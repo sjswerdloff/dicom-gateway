@@ -283,12 +283,12 @@ async fn serve_with_grace(
 }
 
 /// How long a stop gives tasks still on the runtime, once the frontends have
-/// returned, before the process exits without them (#27).
+/// returned, before the process exits without them.
 pub(crate) const RUNTIME_SHUTDOWN_LIMIT: Duration = Duration::from_secs(5);
 
 /// End the runtime without waiting forever. `Runtime`'s `Drop` waits for every
 /// task, including an association handler that the shutdown wait limit gave
-/// up on (one stuck in dicom-ul's `accept_tls`, #11), and a stop would then
+/// up on (one stuck in dicom-ul's `accept_tls`), and a stop would then
 /// never exit.
 pub(crate) fn shut_down_runtime(rt: tokio::runtime::Runtime) {
     rt.shutdown_timeout(RUNTIME_SHUTDOWN_LIMIT);
@@ -309,7 +309,7 @@ mod restart_tests {
     use super::restart_wanted;
     use std::sync::atomic::AtomicBool;
 
-    /// A stop wins over a restart, whichever came first (#23 review).
+    /// A stop wins over a restart, whichever came first.
     #[test]
     fn a_restart_happens_only_when_asked_for_and_no_stop_was() {
         for (restart, stop, expected) in [(false, false, false), (true, false, true), (false, true, false), (true, true, false)] {
@@ -331,7 +331,7 @@ mod runtime_shutdown_tests {
 
     /// A task that never returns (here, blocked in `block_in_place`, as a
     /// handler stuck in dicom-ul's accept_tls is) does not hold the runtime's
-    /// shutdown past the limit (#27).
+    /// shutdown past the limit.
     #[test]
     fn a_stuck_task_does_not_hold_the_runtime_shutdown() {
         let rt = tokio::runtime::Runtime::new().unwrap();

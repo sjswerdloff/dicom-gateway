@@ -332,7 +332,7 @@ fn main() -> Result<()> {
                 store.checkpoint();
             }
 
-            // A stop that arrived during a restart's drain wins (#23 review).
+            // A stop that arrived during a restart's drain wins.
             let restart = restart_wanted(&restart_requested, &stop_requested);
             if restart {
                 info!("Restarting after graceful shutdown");

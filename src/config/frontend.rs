@@ -310,7 +310,7 @@ pub struct ScpConfig {
     #[serde(default = "default_scp_idle_timeout_secs")]
     pub idle_timeout_secs: u64,
     /// On a stop or restart the SCP stops accepting and waits for open
-    /// associations to end (#21). `true`: once `shutdown_wait_limit_secs`
+    /// associations to end. `true`: once `shutdown_wait_limit_secs`
     /// have passed, close the ones still open and carry on, so a restart for a
     /// renewed certificate always happens. `false`: wait as long as they last.
     /// Default: true.

@@ -857,7 +857,7 @@ async fn cget_handler_sends_cstore_sub_operations() {
 
 /// A caller that asks for a C-GET and then stops reading is cut off by the
 /// idle timeout, not left holding the association (and a shutdown) for as
-/// long as it stays connected (#24). The instance is larger than any socket
+/// long as it stays connected. The instance is larger than any socket
 /// buffer, so the gateway's write blocks once the caller stops reading.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_caller_that_stops_reading_is_cut_off_at_the_idle_timeout() {
@@ -905,7 +905,7 @@ async fn a_caller_that_stops_reading_is_cut_off_at_the_idle_timeout() {
     });
     // Without the write timeout the handler never returns, so returning at all is
     // the property. The ceiling only names a regression before nextest's 120 s kill:
-    // building and sending 64 MB in a debug build took 39 s on a clamped runner (#34),
+    // building and sending 64 MB in a debug build took 39 s on a clamped runner,
     // so no tighter constant is safe, and none is needed to catch the fault.
     let handled = tokio::time::timeout(std::time::Duration::from_secs(100), handler).await;
     let took = started.elapsed();

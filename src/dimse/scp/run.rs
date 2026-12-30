@@ -157,7 +157,7 @@ async fn serve(
                         // association slot from a peer that connects and goes
                         // silent, or that never sends A-ASSOCIATE-RQ at all.
                         // The same bound on writes, for a peer that stops reading
-                        // (an A-ASSOCIATE-RJ to a refused caller included, #24).
+                        // (an A-ASSOCIATE-RJ to a refused caller included).
                         if let Some(idle) = idle_timeout
                             && let Err(e) = std_stream.set_read_timeout(Some(idle))
                                 .and_then(|()| std_stream.set_write_timeout(Some(idle))) {

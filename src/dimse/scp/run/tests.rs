@@ -10,7 +10,7 @@
  * but WITHOUT ANY WARRANTY. See the GNU Affero General Public License
  * for more details (https://www.gnu.org/licenses/).
  */
-//! Shutdown while associations are open (#21). The states an association
+//! Shutdown while associations are open. The states an association
 //! can be in when shutdown arrives: none open; mid-association with more
 //! to send; connected but silent. Each must end with `serve` returning,
 //! and only the first may return before the association ends.
@@ -116,7 +116,7 @@ async fn shutdown_with_nothing_open_stops_at_once() {
         .unwrap();
 }
 
-/// The case Stuart asked for: shutdown arrives between instances of a
+/// Shutdown arrives between instances of a
 /// transfer. The rest of the transfer is stored, the release is answered,
 /// and only then does `serve` return. A new connection is refused meanwhile.
 #[tokio::test(flavor = "multi_thread")]
@@ -257,7 +257,7 @@ async fn shutdown_waits_for_what_a_close_hook_emits() {
 
 /// The same after the association is established: dicom-ul's establish()
 /// replaces the socket's read timeout, so the idle timeout must be passed
-/// to it as an association option (Cora's reproduction on #23).
+/// to it as an association option.
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_with_an_established_silent_association_ends_at_the_idle_timeout() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
