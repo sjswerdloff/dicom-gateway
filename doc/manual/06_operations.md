@@ -338,7 +338,9 @@ With `shutdown_wait_limit = false` there is no limit, so a sender that keeps an 
 
 While it waits for associations, pipeline work or sends, the log says so every 10 seconds. A page that saved a configuration says so too, and the configuration page shows it at the top. A configuration saved, or a certificate renewed, during the wait needs no second restart: the gateway reads the files as they are when it starts again.
 
-A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it.
+A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it. On Windows the service shows as running (`sc query`, `services.msc`, the tray) while a restart waits, because Windows refuses a stop for a service that is already shown as stopping. Once a stop is requested it shows as stopping.
+
+On Windows, `service restart`, `service uninstall` and `service install` over an existing service wait until the service has stopped, for as long as it reports progress, and say so. If it reports none for 2 minutes, the command fails and says that the service was not started again (or not removed) and what to run once it has stopped. A service from an older version, which reports no progress, gets 15 minutes. Interrupting `service restart` while it waits leaves the service stopped; start it with `service start`.
 
 A service manager must not cut the wait short, or open associations are aborted and the final database checkpoint and the audit stop event are missing. The systemd unit that `service install` writes therefore sets `TimeoutStopSec=infinity`: the gateway keeps to its own limit, which can change after the unit was written. **Units installed by an earlier version, or written by hand, lack it, and systemd kills the gateway after 90 seconds.** Run `service install` again, or add the line. To end a stop that takes too long, run `systemctl kill <unit>`, which counts as the second signal.
 
