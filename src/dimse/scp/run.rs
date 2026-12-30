@@ -29,6 +29,7 @@ use crate::{
     config::Config,
     frontend_tls::{self, FrontendListener, ServerTls},
     pipeline::PipelineRegistry,
+    shutdown::{sleep_until_or_never, PROGRESS_EVERY},
     tui::GatewayState,
 };
 use super::handler::{handle_connection, reject_connection, Admission};
@@ -49,9 +50,6 @@ fn refuse(
     );
     tokio::task::spawn_blocking(move || reject_connection(stream, meter));
 }
-
-/// How often a shutdown that is waiting on open associations says so.
-const DRAIN_PROGRESS_EVERY: Duration = Duration::from_secs(10);
 
 pub async fn run(
     config: Config,
@@ -234,11 +232,11 @@ async fn serve(
     // Closed first, so nothing new is admitted while the open ones finish.
     drop(listener);
     // One limit for the whole wait, associations and pipeline work together.
-    let deadline = wait_limit.map(|limit| Instant::now() + limit);
-    drain(&mut associations, DRAIN_PROGRESS_EVERY, deadline).await;
+    let deadline = gateway.shutdown.begin(wait_limit);
+    drain(&mut associations, PROGRESS_EVERY, deadline).await;
     // Then what the associations started that outlives them: close hooks and
     // the instances pipelines emitted. Their senders were told it succeeded.
-    wait_for_pipelines(&pipelines, DRAIN_PROGRESS_EVERY, deadline).await;
+    wait_for_pipelines(&pipelines, PROGRESS_EVERY, deadline).await;
 
     info!("DICOM SCP stopped");
     Ok(())
@@ -381,13 +379,6 @@ async fn wait_for_pipelines(pipelines: &PipelineRegistry, progress_every: Durati
         }
     }
     info!("Pipeline work has finished");
-}
-
-async fn sleep_until_or_never(deadline: Option<Instant>) {
-    match deadline {
-        Some(at) => tokio::time::sleep_until(at).await,
-        None => std::future::pending().await,
-    }
 }
 
 #[cfg(test)]

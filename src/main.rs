@@ -301,12 +301,12 @@ fn main() -> Result<()> {
                         endpoint,
                         observe_opts,
                         Arc::clone(&gateway),
-                        stop_rx.clone(),
+                        gateway.shutdown.pages_stop(),
                     );
                 }
 
                 if let Some(opts) = admin_opts {
-                    admin::spawn(opts, Arc::clone(&gateway), stop_rx.clone());
+                    admin::spawn(opts, Arc::clone(&gateway), gateway.shutdown.pages_stop());
                 }
 
                 if let Some(opts) = archive_browser_opts {
@@ -314,7 +314,7 @@ fn main() -> Result<()> {
                         opts,
                         &config_path,
                         Arc::clone(&gateway),
-                        stop_rx.clone(),
+                        gateway.shutdown.pages_stop(),
                     );
                 }
 
@@ -442,11 +442,14 @@ async fn serve_frontends(
     gateway: Arc<GatewayState>,
 ) -> Result<()> {
     log_disabled_services(&config);
+    let wait_limit = config.frontend.scp.shutdown_wait_limit();
+    let (stop_web, web_stop_rx) = tokio::sync::watch::channel(false);
     let result = match config.frontend.mode {
         FrontendMode::Dimse => {
             let backend = Arc::new(build_scp_backend(&config, &instance_dir, &gateway)?);
             info!("Frontend: DIMSE SCP");
-            dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway)).await
+            let scp = dimse::scp::run(config, backend, stop_rx, Arc::clone(&gateway));
+            shutdown::serve(&gateway, wait_limit, scp, std::future::ready(Ok(())), stop_web).await
         }
         FrontendMode::DicomWeb => {
             let fe_cfg = config.frontend.dicomweb.as_ref()
@@ -525,7 +528,8 @@ async fn serve_frontends(
                         fhir::subscription::start_subscription_delivery_task(Arc::clone(&state), sub_rx),
                 }
             }
-            dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, stop_rx).await
+            let web = dicomweb::server::run(fe_cfg, &config.frontend, fhir_mount.as_deref(), state, web_stop_rx);
+            shutdown::serve(&gateway, wait_limit, shutdown::no_scp(stop_rx), web, stop_web).await
         }
         FrontendMode::Both => {
             // Open one ArchiveStore and share it between both frontends.
@@ -586,10 +590,9 @@ async fn serve_frontends(
                 "Frontend: DIMSE SCP + DICOMWeb HTTP"
             );
 
-            tokio::try_join!(
-                dimse::scp::run(config, scp_backend, stop_rx.clone(), Arc::clone(&gateway)),
-                dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, stop_rx),
-            ).map(|_| ())
+            let scp = dimse::scp::run(config, scp_backend, stop_rx, Arc::clone(&gateway));
+            let web = dicomweb::server::run(&fe_cfg, &frontend_cfg, fhir_mount.as_deref(), http_state, web_stop_rx);
+            shutdown::serve(&gateway, wait_limit, scp, web, stop_web).await
         }
     };
 

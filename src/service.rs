@@ -223,18 +223,18 @@ fn run_service(_arguments: Vec<OsString>) -> Result<()> {
                 endpoint,
                 observe_opts,
                 std::sync::Arc::clone(&gateway),
-                stop_rx.clone(),
+                gateway.shutdown.pages_stop(),
             );
         }
         if let Some(opts) = admin_opts {
-            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), stop_rx.clone());
+            crate::admin::spawn(opts, std::sync::Arc::clone(&gateway), gateway.shutdown.pages_stop());
         }
         if let Some(opts) = archive_browser_opts {
             crate::archive_browser::spawn(
                 opts,
                 &config_path,
                 std::sync::Arc::clone(&gateway),
-                stop_rx.clone(),
+                gateway.shutdown.pages_stop(),
             );
         }
         crate::run_frontend(config, crate::config::base_dir(&config_path), stop_rx, gateway).await
