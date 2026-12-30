@@ -841,6 +841,22 @@ fn scp_shutdown_wait_limit_defaults_to_fifteen_minutes_and_can_be_switched_off()
     assert_eq!(scp.shutdown_wait_limit(), Some(std::time::Duration::ZERO), "0 closes at once");
 }
 
+#[test]
+fn a_shutdown_wait_limit_over_a_day_is_refused() {
+    let check = |extra: &str| {
+        validate(&parse(&format!(
+            "[frontend.scp]\n{extra}\n[backend]\nmode = \"archive\"\n[archive]\ndir = \"a\"\n"
+        )))
+    };
+    for secs in [0u64, 900, 86_399, 86_400] {
+        check(&format!("shutdown_wait_limit_secs = {secs}")).unwrap();
+    }
+    for secs in [86_401, i64::MAX as u64] {
+        let err = check(&format!("shutdown_wait_limit_secs = {secs}")).unwrap_err().to_string();
+        assert!(err.contains(&secs.to_string()) && err.contains("shutdown_wait_limit = false"), "{err}");
+    }
+}
+
 /// The shipped example states both keys at their defaults, so the
 /// choice is visible to whoever edits it.
 #[test]
