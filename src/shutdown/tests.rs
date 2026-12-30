@@ -382,8 +382,13 @@ async fn a_page_started_after_the_stop_sees_it() {
 
 #[tokio::test]
 async fn a_limit_too_large_for_the_clock_is_no_limit() {
-    assert_eq!(Shutdown::default().begin(Some(Duration::from_secs(i64::MAX as u64))), None);
     assert_eq!(Shutdown::default().begin(Some(Duration::MAX)), None);
+    // The largest number a configuration can hold. Windows' clock can represent that
+    // time and macOS's cannot; on both, the wait does not end.
+    let deadline = Shutdown::default().begin(Some(Duration::from_secs(i64::MAX as u64)));
+    tokio::time::timeout(Duration::from_millis(50), sleep_until_or_never(deadline))
+        .await
+        .expect_err("the wait goes on");
     assert!(Shutdown::default().begin(Some(Duration::from_secs(86_400))).is_some());
 }
 
