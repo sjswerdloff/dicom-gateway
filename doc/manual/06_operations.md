@@ -320,7 +320,11 @@ Before it restarts, the DIMSE listener stops taking new associations and waits f
 
 A restart still ends admin sessions and interrupts running HTTP requests. Senders that retry, as most modalities and PACS do, deliver after the restart.
 
-The same wait applies to a stop. A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it. A service manager may end the wait itself: launchd sends SIGKILL after its exit timeout (20 s by default), and systemd after `TimeoutStopSec`.
+The same wait applies to a stop. A second Ctrl-C or SIGTERM stops at once, without waiting. A stop that arrives while a restart is waiting ends the process instead of restarting it. On Windows the service shows as running (`sc query`, `services.msc`, the tray) while a restart waits, because Windows refuses a stop for a service that is already shown as stopping. Once a stop is requested it shows as stopping.
+
+On Windows, `service restart`, `service uninstall` and `service install` over an existing service wait until the service has stopped, for as long as it reports progress, and say so. If it reports none for 2 minutes, the command fails and says that the service was not started again (or not removed) and what to run once it has stopped. A service from an older version, which reports no progress, gets 15 minutes. Interrupting `service restart` while it waits leaves the service stopped; start it with `service start`.
+
+A service manager may end the wait itself: launchd sends SIGKILL after its exit timeout (20 s by default), and systemd after `TimeoutStopSec`.
 
 ---
 
